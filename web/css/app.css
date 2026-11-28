@@ -161,6 +161,10 @@ p { text-wrap: pretty; }
 }
 :focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
 :focus:not(:focus-visible) { outline: none; }
+/* Focus the page moves by itself after a tap or click (a dialog closing, back from a session) gets no ring: rings are
+   for keys (ui/dom.js trackInput). Fields keep theirs, and a dialog never draws one around itself. */
+html[data-input="pointer"] :focus-visible:not(input, textarea, select) { outline: none; }
+dialog:focus { outline: none; }
 a { color: var(--ink); text-underline-offset: 3px; text-decoration-color: var(--rim-strong); }
 /* Every :hover rule goes inside @media (hover: hover) and (pointer: fine) (a tap would leave it stuck on a touch
    screen) and behind :where(html:not([data-bg])): in Headroom Viewer's and Server's windows, data-bg marks the window

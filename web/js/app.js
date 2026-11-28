@@ -1,7 +1,7 @@
 // Headroom web client — entry point. Signed out: "Got a code?" and sign in / create account. Signed in: your
 // devices (every device that has signed in with Headroom Server) and your Account page. Then sessions.
 import { Session } from './session.js';
-import { h, svg, dialog, confirmAction, toast, announce, field, busy, nextId, plural, trackWindowFront } from './ui/dom.js';
+import { h, svg, dialog, confirmAction, toast, announce, field, busy, nextId, plural, trackWindowFront, trackInput } from './ui/dom.js';
 import { avatar, accountPerson, personLabel, usernameProblem, normalizeUsername, typedNameProblem, USERNAME_MAX } from './ui/people.js';
 import { I } from './ui/icons.js';
 import { lightOf } from './ui/light.js';
@@ -26,6 +26,7 @@ async function main() {
   }
   Account.forgetOldData();
   $('btn-code').addEventListener('click', () => codeFlow());
+  trackInput();
   if (nativeViewer) { watchForUpdates(); trackWindowFront(); }
   // Never create history entries: iOS standalone edge-swipe "back" would leave the app.
   const hash = new URLSearchParams(location.hash.slice(1));

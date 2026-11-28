@@ -184,6 +184,7 @@ label.check input { width: 20px; height: 20px; margin: 0; accent-color: var(--pr
 .switch input:checked + span { background: var(--l-mid); box-shadow: inset 0 0 0 1px rgba(255, 255, 255, .18), 0 0 14px -2px color-mix(in srgb, var(--l-glow) 70%, transparent); }
 .switch input:checked + span::after { transform: translateX(18px); background: #fff; }
 .switch input:focus-visible + span { outline: 2px solid var(--focus); outline-offset: 2px; }
+html[data-input="pointer"] .switch input:focus-visible + span { outline: none; } /* as app.css: rings are for keys */
 @media (prefers-reduced-motion: reduce) { .switch span, .switch span::after { transition: none; } }
 
 /* messages */

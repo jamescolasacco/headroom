@@ -60,6 +60,31 @@ export function trackWindowFront() {
 }
 
 /**
+ * How the page was last used, on <html data-input>: "pointer" after a tap or click, "keys" after a key that moves
+ * around the page. Focus the page moves by itself (a dialog closing, coming back from a session) then draws its ring
+ * only for keyboard users (app.css): Safari draws one after a tap too. The control last pressed is kept, because
+ * Safari doesn't focus a button you tap: confirmAction goes back to it.
+ */
+let pressed = null;
+export function trackInput() {
+  const root = document.documentElement;
+  const set = kind => { if (root.dataset.input !== kind) root.dataset.input = kind; };
+  addEventListener('pointerdown', e => {
+    set('pointer');
+    pressed = e.target?.closest?.(CONTROL) || null;
+  }, true);
+  addEventListener('keydown', e => {
+    if (e.metaKey || e.ctrlKey || e.altKey || MODIFIERS.has(e.key)) return; // a shortcut, or a modifier on its own
+    // Typing in a field isn't moving around (a phone's keyboard types too); Tab and Escape always are.
+    if (e.key === 'Tab' || e.key === 'Escape' || !typingIn(e.target)) set('keys');
+  }, true);
+}
+const CONTROL = 'button, a[href], input, select, textarea, summary, [tabindex]:not([tabindex="-1"])';
+const MODIFIERS = new Set(['Shift', 'Control', 'Alt', 'Meta', 'CapsLock', 'Fn']);
+const typingIn = el => !!el?.matches?.('textarea, [contenteditable]:not([contenteditable="false"]), '
+  + 'input:not([type=checkbox], [type=radio], [type=button], [type=submit], [type=reset], [type=range], [type=color], [type=file])');
+
+/**
  * Tells screen readers about something that changed, politely. The region (#announcer) is always in the page and
  * starts empty, so every update is read; clearing it first makes a repeated message read again.
  */
@@ -330,7 +355,8 @@ export function dialog(build) {
 export function confirmAction({ title, message, confirm, run }) {
   const dlg = document.getElementById('dlg-confirm');
   if (!dlg) return Promise.resolve(false);
-  const opener = document.activeElement;
+  // The button that asked: after a tap Safari leaves focus on whatever held it (often the dialog underneath).
+  const opener = document.documentElement.dataset.input === 'pointer' && pressed?.isConnected ? pressed : document.activeElement;
   return new Promise(resolve => {
     let settled = false;
     const finish = v => { if (settled) return; settled = true; if (dlg.open) dlg.close(); resolve(v); };
