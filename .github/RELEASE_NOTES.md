@@ -1,5 +1,18 @@
 Remote desktop for your own computers, and quick help with a code: **Headroom Server** on the computer you want to reach; **Headroom Viewer**, any browser, or an iPhone/iPad on the device you use.
 
+## New in 0.4.14: usernames
+
+- **Usernames.** Every account now has a unique username and a picture. In a session, everyone sees who joins and leaves, as "robin (robin@example.com) joined", and Headroom Server's window, notifications and Stop bar use the same names. Existing accounts get a username made from their email. You can change yours under Account → Username with your password, once every 30 days (a name Headroom picked can be changed right away). No two accounts can have the same name, even a look-alike: 0 and o, or rn and m, count as the same.
+- **Who's asking to connect.** Enter a code while signed in, and the computer's Accept prompt shows your username and email; Got a code? shows how you'll appear. Guests who type a name show as "Name (Guest)".
+- **Account button.** It shows your picture and username instead of a cut-off email, and the Account dialog starts with who you are.
+- **Removing asks first.** Remove device, Sign out a browser and Delete account ask in a dialog (a sheet from the bottom on phones) instead of a double tap. So do Sign out and Stop server in Headroom Server's window.
+- **Headroom Server's window.** Let someone connect shows the code's screen first, with Copy code. Requests and Connected show pictures, Home keeps status apart from actions, the computer's name is edited in place, and a whole settings row flips its switch. On Windows, a session that ends is announced at once.
+- **Layout.** Bigger touch targets (44 pt), dialog close bars that turn solid when scrolled, and a smaller headline on phones. A tap no longer leaves a focus outline behind; the keyboard still shows one.
+- **Leaving a session.** The screen shrinks back into its tile every time you leave (after sessions longer than 20 seconds it was always cut short) and keeps its picture on the way out, and opening and closing run smoother. With Reduce Motion, the pages cross-fade.
+- **Sound in Chrome-based browsers.** In Chrome, Edge, Android browsers and the Windows Viewer, the connection now runs in the background, so a busy page can't interrupt the sound: in tests that froze the page for up to half a second, it didn't drop out once. Safari, iPhone, iPad, the Mac Viewer and Firefox pass it through the page anyway, so nothing changes there.
+
+**Updating:** both apps update themselves (**Restart to update**). Usernames and the "joined" messages need 0.4.14 on the computer you connect to and on your Headroom server. On your own Headroom server, `git pull` and run `tools/install-account-server-linux.sh` again; the server backs up its account database before giving existing accounts their usernames.
+
 ## New in 0.4.13: audio priority for music
 
 - **Audio priority.** Settings → Audio priority sends the computer's sound ahead of the picture, so a busy screen or a slow connection doesn't break it up. Your device holds a steady reserve of sound and absorbs clock drift without skipping. The picture isn't delayed to match it.
