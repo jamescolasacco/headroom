@@ -14,6 +14,11 @@ export const isWindows = /Windows/.test(ua);
 /** Apple keyboard conventions (Cmd key). */
 export const isApple = isMac || isIOS;
 export const isWebKit = isIOS || (/AppleWebKit/.test(ua) && !/Chrome|Chromium|Edg\//.test(ua));
+/**
+ * Blink (Chrome, Edge, Android browsers, the Windows Viewer's WebView2): the one engine whose worker sockets don't wait
+ * on the page's main thread (connection.js), which no feature reveals.
+ */
+export const isChromium = !isWebKit && /(?:Chrome|Chromium)\/\d/.test(ua); // (HeadlessChrome/ too)
 export const isTouchPrimary = matchMedia('(pointer: coarse)').matches || isIOS || isAndroid;
 export const isStandalone = matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
 export const hasKeyboardLock = !!(navigator.keyboard && navigator.keyboard.lock);
