@@ -879,7 +879,6 @@ export class Session {
     this.typing?.reset();
     this._safeProbe?.remove();
     this.conn?.close();
-    this.presenter?.close();
     this.audio?.close();
     this.clipboard?.dispose();
     this.stats?.dispose();
@@ -900,9 +899,12 @@ export class Session {
     window.visualViewport?.removeEventListener('resize', this._onScreen);
     window.visualViewport?.removeEventListener('scroll', this._onScreen);
     this._lockPageZoom(false);
-    for (const k of ['top', 'left', 'width', 'height', 'right', 'bottom', '--keys-h', '--inset-bottom']) $('viewer').style.removeProperty(k);
-    document.documentElement.style.removeProperty('--inset-bottom');
+    // The screen shrinks back into its tile as it was: its picture and its place on the page go only once the
+    // transition has taken its last look at it (leaveWith runs `leave` then), so it doesn't blank or jump first.
     const leave = () => {
+      this.presenter?.close();
+      for (const k of ['top', 'left', 'width', 'height', 'right', 'bottom', '--keys-h', '--inset-bottom']) $('viewer').style.removeProperty(k);
+      document.documentElement.style.removeProperty('--inset-bottom');
       $('overlay').hidden = true;
       $('stats').hidden = true;
       $('toolbar').replaceChildren();

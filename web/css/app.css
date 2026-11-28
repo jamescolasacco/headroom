@@ -370,13 +370,24 @@ label.field { display: block; margin: var(--s4) 0 6px; font-size: var(--t-label)
 .host-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 268px)); gap: 30px 24px; margin-bottom: var(--s6); }
 .host { position: relative; }
 .host-main {
-  display: grid; width: 100%; gap: 12px; padding: 0; min-height: 0; border: 0; border-radius: var(--r-screen);
+  position: relative; display: grid; width: 100%; gap: 12px; padding: 0; min-height: 0; border: 0; border-radius: var(--r-screen);
   background: none; text-align: left; font-weight: 400; justify-content: stretch; align-items: start;
 }
+/* The screen's light on the room is drawn under it, not by it: when the screen grows into a session (or shrinks back
+   into its tile), the light stays with the page and fades with it, instead of being cut off at the screen's edge. */
+.host-main::before {
+  content: ""; position: absolute; inset: 0 0 auto; aspect-ratio: 16 / 10; border-radius: var(--r-screen); pointer-events: none;
+  box-shadow: 0 16px 44px -14px color-mix(in srgb, var(--l-glow) 62%, transparent);
+  transition: box-shadow .3s var(--ease-out), transform .3s var(--ease-out);
+}
+.host-main .face { box-shadow: inset 0 0 0 1px rgba(255, 255, 255, .14); }
+.host.offline .host-main::before { box-shadow: none; }
+.host.offline .host-main .face { box-shadow: inset 0 0 0 1px var(--rim); }
 .host-main:focus-visible { outline-offset: 6px; border-radius: 16px; }
 @media (hover: hover) and (pointer: fine) {
   :where(html:not([data-bg])) .host-main:hover { background: none; }
-  :where(html:not([data-bg])) .host-main:hover .face { transform: translateY(-2px); box-shadow: inset 0 0 0 1px rgba(255, 255, 255, .2), 0 22px 54px -14px color-mix(in srgb, var(--l-glow) 78%, transparent); }
+  :where(html:not([data-bg])) .host-main:hover .face { transform: translateY(-2px); box-shadow: inset 0 0 0 1px rgba(255, 255, 255, .2); }
+  :where(html:not([data-bg])) .host-main:hover::before { transform: translateY(-2px); box-shadow: 0 22px 54px -14px color-mix(in srgb, var(--l-glow) 78%, transparent); }
   :where(html:not([data-bg])) .host.offline .host-main:hover .face { box-shadow: inset 0 0 0 1px var(--rim-strong); }
 }
 button.host-main:not(:disabled):not([aria-disabled="true"]):active { transform: scale(.985); } /* a big surface presses less */
@@ -814,9 +825,11 @@ button.task-row:not(:disabled):not([aria-disabled="true"]):active { transform: n
 .drop-hint { position: absolute; inset: 12px; border: 2px dashed var(--light); border-radius: 20px; z-index: 25; display: grid; place-items: center; background: rgba(9, 11, 16, .62); color: #fff; font: 600 var(--t-h3) var(--display); pointer-events: none; }
 
 /* ------------------------------------------------------------------ the screen grows into the session */
-::view-transition-group(screen) { animation-duration: .42s; animation-timing-function: var(--ease-screen); }
+/* Each picture covers the box, which clips it; app.js reshape() moves them all on transforms and opacity only. */
+::view-transition-group(screen) { animation-duration: .42s; animation-timing-function: var(--ease-screen); overflow: clip; }
 ::view-transition-old(screen), ::view-transition-new(screen) { animation-duration: .42s; height: 100%; object-fit: cover; }
 ::view-transition-old(root), ::view-transition-new(root) { animation-duration: .25s; }
+::view-transition-group(root) { animation-name: none; } /* the page doesn't change size: nothing to resize */
 .leaving::view-transition-group(screen), .leaving::view-transition-old(screen), .leaving::view-transition-new(screen) { animation-duration: .3s; } /* back: quicker */
 
 /* ------------------------------------------------------------------ touch: 44px targets for fingers */
@@ -833,8 +846,10 @@ button.task-row:not(:disabled):not([aria-disabled="true"]):active { transform: n
   @starting-style { .toast:popover-open { transform: translateX(-50%); } }
   .toolbar.hidden, .toolbar.pinned.hidden { transform: translateX(-50%); }
   .task-row svg, .sheet summary::after { transition: none; }
-  :where(html:not([data-bg])) .host-main:hover .face { transform: none; }
+  :where(html:not([data-bg])) .host-main:hover .face, :where(html:not([data-bg])) .host-main:hover::before { transform: none; }
   .ripple { display: none; }
   .spinner { animation-duration: 1.6s; } /* still turning: still "working" */
-  ::view-transition-group(*), ::view-transition-old(*), ::view-transition-new(*) { animation: none !important; }
+  /* The screen doesn't grow into the session: the two pages cross-fade (app.js names no tile either). */
+  #viewer { view-transition-name: none; }
+  ::view-transition-old(root), ::view-transition-new(root) { animation-duration: .2s; }
 }
