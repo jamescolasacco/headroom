@@ -4,11 +4,12 @@
 // events, sendJson/sendBinary, buffered and reconnects. Chromium delivers a worker's socket messages on the worker's
 // own thread, so sound and pictures go from there straight to the player's worklet and the video worker (routeAudio,
 // routeVideo), frames are acked there, and a busy page (sheets, layout, GC) can't hold any of it up. WebKit (Safari,
-// every iOS browser, the Mac Viewer) passes a worker's socket messages through the page's main thread all the same
-// (measured: a 500 ms main-thread stall silences a worker's socket for as long), so there the socket stays here, as it
-// always was. globalThis.__headroomSocketWorker = true / false overrides the choice (tests).
+// every iOS browser, the Mac Viewer) and Firefox pass a worker's socket messages through the page's main thread all
+// the same (WebKit measured: a 500 ms main-thread stall silences a worker's socket for as long; both read in their
+// source: docs/research/worker-networking-threads.md), so there the socket stays here, as it always was.
+// globalThis.__headroomSocketWorker = true / false overrides the choice (tests).
 import { H2C, FrameAssembler, frameAck, parseAudio } from './protocol.js';
-import { deviceLabel, platformId, isWebKit } from './platform.js';
+import { deviceLabel, platformId, isChromium } from './platform.js';
 
 // An accepted guest can come back after a drop for 2 minutes from when the computer notices it
 // (SupportService.resumeGrace), which can be 20 s late (a connection that went silent). After that, trying again only
@@ -20,7 +21,7 @@ const OPEN = 1, CLOSING = 2, CLOSED = 3;
 function socketWorkerWanted() {
   const o = globalThis.__headroomSocketWorker;
   if (typeof o === 'boolean') return o;
-  return !isWebKit && typeof Worker === 'function' && typeof MessageChannel === 'function';
+  return isChromium && typeof Worker === 'function' && typeof MessageChannel === 'function';
 }
 
 /** The socket worker, one per Connection: its sockets by id and the messages that aren't any socket's. */
