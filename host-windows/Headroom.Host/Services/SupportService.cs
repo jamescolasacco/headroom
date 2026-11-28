@@ -2,6 +2,7 @@ using System.Security.Cryptography;
 using System.Text;
 using Headroom.Host.Config;
 using Headroom.Host.Security;
+using Headroom.Host.Session;
 using Headroom.Host.Util;
 
 namespace Headroom.Host.Services;
@@ -35,11 +36,12 @@ public sealed class SupportService
         public string Value => Slot + Secret;
     }
 
-    private sealed record Pending(string Id, string Name, string? Ip, string? Country, DateTimeOffset Created, TaskCompletionSource<Decision?> Done);
+    private sealed record Pending(string Id, string Name, Person Person, string? Ip, string? Country, DateTimeOffset Created, TaskCompletionSource<Decision?> Done);
 
     private sealed class Session
     {
         public required PairedDevice Device;
+        public required Person Person;
         public required string TokenHash;
         public required DateTime Created;
         public DateTime LastSeen;
@@ -113,11 +115,13 @@ public sealed class SupportService
 
     /// <summary>
     /// Asks the person at this PC (the tray app and the settings window show the request). Null if declined, or after
-    /// two minutes without an answer.
+    /// two minutes without an answer. <paramref name="person"/>: who is asking, signed in (the relay vouched for them)
+    /// or the name they typed.
     /// </summary>
-    public async Task<Decision?> RequestApprovalAsync(string name, string? ip, string? country, CancellationToken ct)
+    public async Task<Decision?> RequestApprovalAsync(string name, string? ip, string? country, CancellationToken ct, Person? person = null)
     {
-        var p = new Pending(AuthService.Base64Url(RandomNumberGenerator.GetBytes(6)), name, ip, country, DateTimeOffset.UtcNow,
+        var who = person ?? Person.Typed(name);
+        var p = new Pending(AuthService.Base64Url(RandomNumberGenerator.GetBytes(6)), who.Name, who, ip, country, DateTimeOffset.UtcNow,
             new TaskCompletionSource<Decision?>(TaskCreationOptions.RunContinuationsAsynchronously));
         lock (_gate)
         {
@@ -125,13 +129,13 @@ public sealed class SupportService
             if (_pending.Count >= MaxPending || ServerSwitch.Shared.Stopped) return null;
             _pending.Add(p);
         }
-        Log.Info("guest", $"'{name}' ({ip ?? "?"}{(country != null ? ", " + country : "")}) asks to connect; waiting for an answer here");
+        Log.Info("guest", $"'{who.Label}' ({ip ?? "?"}{(country != null ? ", " + country : "")}) asks to connect; waiting for an answer here");
         try
         {
             var timeout = Task.Delay(ApprovalTimeout, ct);
             var done = await Task.WhenAny(p.Done.Task, timeout);
             if (done == p.Done.Task) return p.Done.Task.Result;
-            if (!ct.IsCancellationRequested) Log.Info("guest", $"no answer for '{name}' within {ApprovalTimeout.TotalSeconds:0} s: declined");
+            if (!ct.IsCancellationRequested) Log.Info("guest", $"no answer for '{who.Label}' within {ApprovalTimeout.TotalSeconds:0} s: declined");
             return null;
         }
         finally
@@ -151,7 +155,7 @@ public sealed class SupportService
         }
         if (p == null) return false;
         accept &= !ServerSwitch.Shared.Stopped; // nobody gets in while stopped
-        Log.Info("guest", $"'{p.Name}' " + (accept
+        Log.Info("guest", $"'{p.Person.Label}' " + (accept
             ? $"accepted{(viewOnly ? " (view only)" : "")}{(files ? ", files" : "")}{(clipboard ? ", clipboard" : "")}"
             : "declined"));
         // Declining ends the code too, so whoever had it can't ask again with it (make a new one for the right person).
@@ -187,13 +191,14 @@ public sealed class SupportService
     /// After acceptance: the identity the session runs under and its resume key. Uses up the code; anyone else still
     /// waiting with it is declined.
     /// </summary>
-    public (PairedDevice Device, string Token) StartSession(string name, Decision decision, string? ip)
+    public (PairedDevice Device, string Token) StartSession(string name, Decision decision, string? ip, Person? person = null)
     {
         var token = AuthService.Base64Url(RandomNumberGenerator.GetBytes(32));
+        var who = person ?? Person.Typed(name);
         var dev = new PairedDevice
         {
             Id = "guest:" + AuthService.Base64Url(RandomNumberGenerator.GetBytes(6)),
-            Name = name,
+            Name = who.Name,
             TokenHash = AuthService.HashToken(token),
             Created = DateTimeOffset.UtcNow,
             LastAddress = ip,
@@ -209,7 +214,7 @@ public sealed class SupportService
             others = _pending.ToList();
             _pending.Clear();
             Prune();
-            _sessions[dev.Id] = new Session { Device = dev, TokenHash = dev.TokenHash, Created = DateTime.UtcNow, LastSeen = DateTime.UtcNow, Rights = rights };
+            _sessions[dev.Id] = new Session { Device = dev, Person = who, TokenHash = dev.TokenHash, Created = DateTime.UtcNow, LastSeen = DateTime.UtcNow, Rights = rights };
         }
         if (hadCode) RelayService.Shared.ReleaseSlot();
         foreach (var p in others) p.Done.TrySetResult(null);
@@ -233,6 +238,15 @@ public sealed class SupportService
     public SessionRights? Rights(string deviceId)
     {
         lock (_gate) return _sessions.TryGetValue(deviceId, out var s) ? s.Rights : null;
+    }
+
+    /// <summary>
+    /// Who an accepted guest is (also when they come back with their resume key). Not named Person as on the Mac: a method
+    /// of that name would hide the Person type in this class.
+    /// </summary>
+    public Person? GuestPerson(string deviceId)
+    {
+        lock (_gate) return _sessions.TryGetValue(deviceId, out var s) ? s.Person : null;
     }
 
     /// <summary>The person here changed what a guest may do: applies at once, to the running session too.</summary>
@@ -293,7 +307,11 @@ public sealed class SupportService
                 return new
                 {
                     code = _code == null ? null : new { code = _code.Value, expiresAt = new DateTimeOffset(_code.Expires, TimeSpan.Zero), link = Link(site, _code.Value) },
-                    requests = _pending.Select(p => new { id = p.Id, name = p.Name, address = p.Ip, country = p.Country, created = p.Created }).ToList(),
+                    requests = _pending.Select(p => new
+                    {
+                        id = p.Id, name = p.Name, person = p.Person.Json, label = p.Person.Label,
+                        address = p.Ip, country = p.Country, created = p.Created,
+                    }).ToList(),
                 };
             }
         }

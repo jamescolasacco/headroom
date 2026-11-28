@@ -7,6 +7,7 @@ using System.Security.Cryptography;
 using System.Text.Json;
 using Headroom.Host.Config;
 using Headroom.Host.Security;
+using Headroom.Host.Session;
 using Headroom.Host.Util;
 
 namespace Headroom.Host.Services;
@@ -16,11 +17,11 @@ namespace Headroom.Host.Services;
 /// reach it from anywhere; signed in or not, a guest code finds it. No port forwarding, no setup.
 ///
 /// A control WebSocket stays open to the relay. When a viewer arrives, the relay sends {"t":"open","id":…} (with the
-/// viewer's address, country, and whether they came with a guest code); this PC opens a tunnel WebSocket and pipes
-/// its binary messages to and from a private loopback-only Kestrel port (<see cref="LocalPort"/>). The web host
-/// treats connections on that port as relayed: never local, only session paths, with the viewer's address, country
-/// and guest flag from the relay's X-Headroom-* headers and the "open" message (<see cref="Tunnel"/>). Same protocol
-/// as the Mac host.
+/// viewer's address, country, whether they came with a guest code, and who they are if they came with one signed in);
+/// this PC opens a tunnel WebSocket and pipes its binary messages to and from a private loopback-only Kestrel port
+/// (<see cref="LocalPort"/>). The web host treats connections on that port as relayed: never local, only session
+/// paths, with the viewer's address, country and guest flag from the relay's X-Headroom-* headers and the "open"
+/// message, and who they are from the "open" message alone (<see cref="Tunnel"/>). Same protocol as the Mac host.
 /// </summary>
 public sealed class RelayService
 {
@@ -33,10 +34,11 @@ public sealed class RelayService
     public sealed record Slot(string Digits, DateTime Expires);
 
     /// <summary>
-    /// Who a tunnel is for, as the relay's "open" message described them. Loopback: the tunnel's end of the loopback hop
-    /// (a session with audio priority keeps its receive buffer small).
+    /// Who a tunnel is for, as the relay's "open" message described them. User: who they are, signed in to Headroom with a
+    /// guest code (the relay redeemed their one-time ticket). Loopback: the tunnel's end of the loopback hop (a session
+    /// with audio priority keeps its receive buffer small).
     /// </summary>
-    public sealed record TunnelInfo(string? Ip, string? Country, bool Guest, Socket? Loopback = null);
+    public sealed record TunnelInfo(string? Ip, string? Country, bool Guest, Person? User = null, Socket? Loopback = null);
 
     /// <summary>Open tunnels by the local port of their loopback connection (= the relay listener's remote port).</summary>
     private static readonly ConcurrentDictionary<int, TunnelInfo> Tunnels = new();
@@ -225,7 +227,9 @@ public sealed class RelayService
                     {
                         var ip = Str("client") is { Length: <= 64 } client && IPAddress.TryParse(client, out var parsed) ? parsed.ToString() : null;
                         var guest = root.TryGetProperty("guest", out var g) && g.ValueKind == JsonValueKind.True;
-                        _ = TunnelAsync(b, nonce, new TunnelInfo(ip, CountryCode(Str("country")), guest));
+                        // Signed in, with a code: the relay says who they are (it redeemed their one-time ticket).
+                        var user = guest && root.TryGetProperty("user", out var u) ? Person.SignedIn(u, guest: true) : null;
+                        _ = TunnelAsync(b, nonce, new TunnelInfo(ip, CountryCode(Str("country")), guest, user));
                     }
                     break;
                 case "slot":

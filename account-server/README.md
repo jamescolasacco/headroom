@@ -6,8 +6,9 @@ sessions go directly between devices and computers.
 
 ```bash
 node server.mjs                       # http://0.0.0.0:8780, data in ./data
-node server.mjs add-user <name>       # create an account (asks for the password)
-node server.mjs list-users | reset-password <name> | reset-2fa <name> | delete-user <name>
+node server.mjs add-user <email>      # create an account (asks for the password)
+node server.mjs set-username <email> <name>   # rename someone (an offensive or misleading username)
+node server.mjs list-users | reset-password <email> | reset-2fa <email> | delete-user <email>
 node test.mjs                         # tests (in-process, temporary data dir)
 ```
 

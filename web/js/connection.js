@@ -43,6 +43,8 @@ export class Connection extends EventTarget {
     const u = new URL(this.host.url);
     u.protocol = u.protocol === 'http:' ? 'ws:' : 'wss:';
     u.pathname = u.pathname.replace(/\/$/, '') + '/ws'; // through the relay: …/r/<device>/ws, or …/c/<code>/ws for a guest
+    // Signed in, entering a code: a one-time ticket, so the computer hears from the relay who this is (used up here).
+    if (this.host.support && !this.host.token && this.host.ticket) { u.searchParams.set('ticket', this.host.ticket); this.host.ticket = null; }
     return u.toString();
   }
 

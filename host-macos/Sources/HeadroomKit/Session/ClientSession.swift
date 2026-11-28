@@ -21,6 +21,14 @@ public final class ClientSession: WebSocketPeer, VideoSink {
     public let id = Bytes.base64Url(Bytes.random(6))
     public let connectedAt = Date()
     public private(set) var device: PairedDevice?
+    /// Who this is, as this computer and everyone in its sessions see them ("robin (robin@example.com)", "Alex (Guest)"):
+    /// a guest as they came in; this computer's own account as it is now (a new username shows at once).
+    public var person: Person? {
+        guard let dev = device else { return nil }
+        if dev.id.hasPrefix("guest:") { return guestPerson ?? Person.typed(dev.name) }
+        return AccountService.shared.owner(browser: dev.name) ?? Person(name: dev.name, verified: true, guest: false)
+    }
+    private var guestPerson: Person?
     public var remoteAddress: String { (transport?.remoteIP ?? "?") + (transport?.relayed == true ? " (via relay)" : "") }
     /// The viewer's country, as the relay saw it.
     public var country: String? { transport?.country }
@@ -209,10 +217,9 @@ public final class ClientSession: WebSocketPeer, VideoSink {
             transport?.close(code: .policyViolation, reason: "bad code")
             return
         }
-        // The name is whatever they typed: shown as unverified. Only printable characters, kept short.
-        let given = (support.str("name") ?? "").unicodeScalars.filter { !CharacterSet.controlCharacters.contains($0) && !CharacterSet.illegalCharacters.contains($0) }
-        let trimmed = String(String.UnicodeScalarView(given)).trimmingCharacters(in: .whitespacesAndNewlines)
-        let name = trimmed.isEmpty ? "Someone" : String(trimmed.prefix(40))
+        // Signed in: who the relay says they are. Otherwise the name they typed, shown as "(Guest)", unverified.
+        let who = transport?.relayPerson ?? Person.typed(support.str("name"))
+        let name = who.name
         awaitingApproval = true
         pendingWho = (name, ip)
         let waiting: JSONObject = ["t": "pending", "message": "Waiting for the person at \(HostInfo.name) to accept…"]
@@ -223,7 +230,7 @@ public final class ClientSession: WebSocketPeer, VideoSink {
         keepAlive.setEventHandler { [weak self] in self?.sendJson(waiting) }
         keepAlive.resume()
         pendingTimer = keepAlive
-        SupportService.shared.requestApproval(name: name, ip: ip, country: transport?.country) { [weak self] decision in
+        SupportService.shared.requestApproval(name: name, ip: ip, country: transport?.country, person: who) { [weak self] decision in
             guard let self else { return }
             self.queue.async {
                 self.pendingTimer?.cancel()
@@ -236,8 +243,8 @@ public final class ClientSession: WebSocketPeer, VideoSink {
                     return
                 }
                 AuthService.recordSuccess(ip)
-                let (dev, token) = SupportService.shared.startSession(name: name, decision: decision, ip: ip)
-                Log.info("guest", "\(self.id): guest session for '\(name)' from \(ip ?? "?")")
+                let (dev, token) = SupportService.shared.startSession(name: name, decision: decision, ip: ip, person: who)
+                Log.info("guest", "\(self.id): guest session for '\(who.label)' from \(ip ?? "?")")
                 var extra: JSONObject = ["resumeToken": token, "support": true]
                 if let path = RelayService.shared.relayPath { extra["relayPath"] = path }
                 self.completeHandshake(dev, ip: ip, extra: extra)
@@ -255,6 +262,7 @@ public final class ClientSession: WebSocketPeer, VideoSink {
         }
         awaitingApproval = false
         device = dev
+        if dev.id.hasPrefix("guest:") { guestPerson = SupportService.shared.person(dev.id) }
         handshakeDone = true
         let cfg = ConfigStore.current
         rights = AuthService.allowed(dev.id) ?? SessionRights(input: false, files: false, clipboard: false, guest: dev.id.hasPrefix("guest:"))
@@ -1181,6 +1189,15 @@ public final class ClientSession: WebSocketPeer, VideoSink {
         }
         sendJson(["t": "error", "code": "ended", "message": message])
         transport?.close(code: .normalClosure, reason: reason)
+    }
+
+    /// Who is connected to this computer now (SessionManager, whenever someone joins or leaves): each viewer says who
+    /// joined and left. `you` is this session, so it doesn't announce itself.
+    func sendPeople(_ people: [JSONObject]) {
+        queue.async { [weak self] in
+            guard let self, self.handshakeDone, !self.closed else { return }
+            self.sendJson(["t": "people", "you": self.id, "people": people])
+        }
     }
 
     public func webSocketClosed() {

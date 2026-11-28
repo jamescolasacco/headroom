@@ -93,14 +93,28 @@ still uses them; new code uses the names above.
   "Offline, last seen 3 h ago". Hover lifts the screen 2px and brightens its glow; press 0.985. In Headroom Viewer,
   "Open in a new window" sits on the screen's corner.
 - **Code screen (`.code-screen`):** the front page's "Got a code?" and its dialog, and the code on Headroom Server.
-  Always night; white text; the code field is dark glass inside it.
+  Always night; white text; the code field is dark glass inside it. On Headroom Server the screen is there before the
+  code: dark glass with ••• ••• ••• and **Create a code** inside it, the scam warning under it (read before sharing);
+  creating one lights it up in place, with **Copy code** where Create a code was, Copy link, Stop sharing and the QR.
+  Signed in, the "Got a code?" dialog says who you'll appear as instead of asking for a name.
 - **This computer (Headroom Server Home):** its screen in its own light beside the status ("Nobody is connected",
-  "Ready. Your devices can connect from anywhere."); warm with a person glyph while someone is connected or asking;
+  "Ready. Your devices can connect from anywhere."), then the status badges in one row and the buttons (Stop server,
+  Stop all) in their own; warm with a person glyph while someone is connected or asking;
   dark with a red warning glyph while it can't be reached yet (missing permissions).
 - **Accept card (`.card.request`):** the riskiest moment, so it is warm: lamp rim and glow, the name marked as
   typed-not-verified, approximate location, the scam warning at full size in `--lamp-wash`, files and clipboard
   unticked, answers in the order **Accept · View only · Decline** (the same in the Mac and Windows prompts), with the
   safe answer, Decline, as the strong button. "No answer in 2 minutes declines."
+- **People (`ui/people.js`):** someone signed in is "username (email)" with their **glow**: a picture drawn from their
+  account (two hues from 25° to 335°, never red; lit from the top like a screen; their initial in white). A guest who
+  typed a name is "Name (Guest)" with a plain circle and a person outline, so the glow also means "signed in". The
+  account button is your glow and username (44 tall on touch), its right edge on the content edge; Account opens on
+  your picture, username and email. Who joined and who left a computer shows in the message bar, with their picture.
+- **Confirm dialog (`confirmAction`):** for what's hard to undo (removing a device, signing a browser out, deleting the
+  account, signing a computer out, stopping the server mid-session): its own small dialog over whatever is open, the
+  question as its heading, one line of what it means, one red button; the X at the top and a click outside cancel. On
+  a phone it rises from the bottom edge (away from the row that was tapped, within a thumb's reach) and it ignores
+  presses for its first half second, so a double tap can't confirm. The button that opened it never changes.
 - **Updates (`.update-banner`):** a downloaded update waiting for a restart is lit (it's "on"), never warm (nobody is
   here) or red (nothing is wrong): a panel with a lit LED, "Headroom 0.4.3 is ready", what restarting does, and
   **Restart to update**. On Headroom Server's Home and the Viewer's home screen; Settings → About says where the
@@ -109,9 +123,13 @@ still uses them; new code uses the names above.
 - **Message bar (`toast()`):** a lit strip (top layer, above dialogs), announced through `#announcer`, pauses while
   hovered or while the tab is hidden; longer messages stay longer.
 - **Dialogs:** solid glass, named by their heading, open on the heading (not the first field), return focus on close.
-  "Got a code?" opens on its field.
-- **Account page:** lists, then one row per task (Password, Two-factor sign-in, Email, Delete account) that opens just
-  that task's form; its result stays shown there when the lists reload.
+  "Got a code?" opens on its field. Scrolled, a dialog's top turns into a solid strip with its name and the X, which the
+  rows pass under (the X never sits on a row's buttons).
+- **Account page:** who you are, your devices, where you're signed in, then one row per task (Username, Password,
+  Two-factor sign-in, Email, Delete account) that opens just that task's form; its result stays shown there when the
+  lists reload.
+- **Headroom Server settings:** rows no wider than a label and its switch need (540), and the whole row is the switch's
+  label. This computer's name: a box sized for a name, with Save beside it.
 - **Session toolbar:** Disconnect, then which computer this is (its lit mini screen, and its name on wide screens),
   then the tools. Keyboard route Ctrl+Alt+Shift+M (focuses the first tool, never Disconnect), arrows move along it,
   Escape returns to the remote; a hidden toolbar is `inert`. Sheets are named like their buttons (which close them

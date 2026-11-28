@@ -131,8 +131,18 @@ public final class AccountService {
             return Device(id: id, name: d.str("name") ?? "Device", tokenHash: hash, viewOnly: d.bool("viewOnly"))
         }
         if let i = body.int("interval"), i >= 5 { interval = TimeInterval(min(i, 300)) }
-        if let email = (body["account"] as? JSONObject)?.str("email"), email != link.email {
-            ConfigStore.update { $0.account?.email = email } // changed on the website
+        // Who owns this computer (changed on the website): its sessions show them as "username (email)".
+        if let owner = body["account"] as? JSONObject {
+            let email = owner.str("email") ?? link.email
+            let person = Person.signedIn(owner, guest: false)
+            if email != link.email || person?.name != link.username || person?.avatar != link.avatar {
+                ConfigStore.update {
+                    $0.account?.email = email
+                    $0.account?.username = person?.name
+                    $0.account?.avatar = person?.avatar
+                }
+                SessionManager.peopleChanged()
+            }
         }
         lock.lock()
         let old = devices
@@ -251,13 +261,22 @@ public final class AccountService {
     /// How account devices are named among this computer's devices and sessions.
     static func localId(_ id: String) -> String { "account:" + id }
 
+    /// The account's owner, connected from one of its browsers: "robin (robin@example.com)" (their email alone with
+    /// an account server older than usernames).
+    func owner(browser: String?) -> Person? {
+        guard let link = ConfigStore.current.account else { return nil }
+        guard let name = link.username else { return Person(name: link.email, verified: true, guest: false, browser: browser) }
+        return Person(name: name, email: link.email, avatar: link.avatar, verified: true, guest: false, browser: browser)
+    }
+
     // ------------------------------------------------------------------ status
 
     public var statusJson: JSONObject? {
         guard let link = ConfigStore.current.account else { return nil }
         lock.lock(); defer { lock.unlock() }
         return [
-            "email": link.email, "lastSync": lastSync as Any?, "error": lastError as Any?,
+            "email": link.email, "username": link.username as Any?, "avatar": link.avatar as Any?,
+            "lastSync": lastSync as Any?, "error": lastError as Any?,
             "signIns": devices.map { ["id": Self.localId($0.id), "name": $0.name] as JSONObject },
         ]
     }

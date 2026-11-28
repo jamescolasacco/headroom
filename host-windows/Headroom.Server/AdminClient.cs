@@ -4,10 +4,13 @@ using System.Text.Json;
 namespace Headroom.Server;
 
 /// <summary>Someone connected: one of your devices, or a guest you accepted.</summary>
-public sealed record ViewerInfo(string Id, string Device, string Address, bool Guest, DateTimeOffset ConnectedAt);
+/// <param name="Label">How they're shown: "robin (robin@example.com)", or "Alex (Guest)".</param>
+/// <param name="Browser">This PC's own account: which of its browsers ("Safari on iPhone").</param>
+public sealed record ViewerInfo(string Id, string Device, string Address, bool Guest, DateTimeOffset ConnectedAt, string Label, string? Browser);
 
 /// <summary>Someone with a guest code, waiting for Accept / Decline.</summary>
-public sealed record SupportRequest(string Id, string Name, string Address, string? Country);
+/// <param name="Label">"bob (bob@example.com)" when they're signed in to Headroom (verified), else "Alex (Guest)".</param>
+public sealed record SupportRequest(string Id, string Name, string Address, string? Country, string Label, bool Verified);
 
 /// <param name="Stopped">"Stop server": the engine runs (the window works) but nobody can connect.</param>
 public sealed record ServerStatus(
@@ -33,16 +36,30 @@ public sealed class AdminClient
                 e.ValueKind == JsonValueKind.Object && e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
             static bool Flag(JsonElement e, string name) =>
                 e.ValueKind == JsonValueKind.Object && e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.True;
+            // Who someone is ({name, email, verified, browser, label, ...}); missing from engines older than usernames.
+            static JsonElement PersonOf(JsonElement e) =>
+                e.ValueKind == JsonValueKind.Object && e.TryGetProperty("person", out var v) && v.ValueKind == JsonValueKind.Object ? v : default;
 
-            var viewers = r.GetProperty("sessions").EnumerateArray().Select(s => new ViewerInfo(
-                Str(s, "id") ?? "",
-                Str(s, "device") ?? "Someone",
-                (Str(s, "remoteAddress") ?? "").Replace(" (via relay)", ""),
-                Flag(s, "guest"),
-                s.TryGetProperty("connectedAt", out var at) && at.TryGetDateTimeOffset(out var since) ? since : DateTimeOffset.UtcNow)).ToList();
+            var viewers = r.GetProperty("sessions").EnumerateArray().Select(s =>
+            {
+                var device = Str(s, "device") ?? "Someone";
+                return new ViewerInfo(
+                    Str(s, "id") ?? "",
+                    device,
+                    (Str(s, "remoteAddress") ?? "").Replace(" (via relay)", ""),
+                    Flag(s, "guest"),
+                    s.TryGetProperty("connectedAt", out var at) && at.TryGetDateTimeOffset(out var since) ? since : DateTimeOffset.UtcNow,
+                    Str(s, "label") ?? device,
+                    Str(PersonOf(s), "browser"));
+            }).ToList();
             var requests = r.TryGetProperty("support", out var sup) && sup.ValueKind == JsonValueKind.Object
                 && sup.TryGetProperty("requests", out var reqs) && reqs.ValueKind == JsonValueKind.Array
-                ? reqs.EnumerateArray().Select(q => new SupportRequest(Str(q, "id") ?? "", Str(q, "name") ?? "Someone", Str(q, "address") ?? "", Str(q, "country"))).ToList()
+                ? reqs.EnumerateArray().Select(q =>
+                {
+                    var name = Str(q, "name") ?? "Someone";
+                    return new SupportRequest(Str(q, "id") ?? "", name, Str(q, "address") ?? "", Str(q, "country"),
+                        Str(q, "label") ?? $"{name} (Guest)", Flag(PersonOf(q), "verified"));
+                }).ToList()
                 : new List<SupportRequest>();
             var host = r.GetProperty("host");
             var settings = r.TryGetProperty("settings", out var st) ? st : default;

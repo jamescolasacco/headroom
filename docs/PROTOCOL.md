@@ -29,7 +29,9 @@ JSON control messages, and binary frames carry media and input. Binary layouts a
    while it asks the person at the computer, then `welcome` (with `"resumeToken"`, used as `token` to reconnect,
    `"support": true` and `"relayPath": "/r/<id>"`, where the session continues: the code is used up) or an error:
    `bad-code` or `declined`. While connected, the host may send `{"t":"permissions","permissions":{…}}` when what
-   the session may do changes (same fields as in `welcome`).
+   the session may do changes (same fields as in `welcome`). A guest signed in to Headroom appears as the relay
+   vouched for them (the tunnel's `open` message, [RELAY.md](RELAY.md)); the `name` they send is then ignored.
+   A typed name loses `@` and brackets, and is shown as "Name (Guest)".
 
    `host.os` is `windows` or `macos`; the client adapts keyboard profiles, the shortcuts menu and the extra-keys
    bar to it. Monitor fields per host:
@@ -171,6 +173,11 @@ The host only ever sees plain key codes.
   - `stats`, with `fps`, `kbps`, `targetKbps`, `encodeMs`, `frameRttMs` and `minRttMs`
   - `notice`, a message for the user
   - `monitors`, the monitor list
+  - `people`, who is connected to the computer now, after `welcome` and whenever someone joins or leaves:
+    `{"t":"people","you":"<this session's id>","people":[{"id","name","email","avatar","verified","guest","browser","label"}]}`.
+    `label` is how to show them ("robin (robin@example.com)", "Alex (Guest)"); `browser` is set for the computer's
+    own account ("Safari on iPhone"). The client remembers the first list after `welcome` and says each change after
+    it ("… joined from Chrome on Windows", "… left"), never its own session. Older hosts never send it.
 - **Liveness**: the client sends `{"t":"ping","id":n,"ts":clientMs}` every second and the host replies
   `{"t":"pong","id":n,"ts":…,"host":µs}`. Either side closes after 20 s of silence.
 

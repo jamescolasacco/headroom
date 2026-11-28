@@ -6,7 +6,7 @@
 // a guest in with a one-time 9-digit code, which the person at the device must accept; guests need only a browser.
 //
 //   node server.mjs                     run (see the settings below and docs/ACCOUNTS.md)
-//   node server.mjs list-users | add-user <email> | disable-user <email> | enable-user <email> | reset-2fa <email> | delete-user <email>
+//   node server.mjs list-users | add-user <email> | set-username <email> <name> | disable-user <email> | enable-user <email> | reset-2fa <email> | delete-user <email>
 //
 // Trust model (docs/ACCOUNTS.md): devices check in with how to reach them and receive the account's signed-in
 // browsers as (id, name, token hash). Each sign-in gets one token *per device*, derived as
@@ -65,9 +65,12 @@ const GUEST_HOSTS_PER_ADDRESS = 5;             // devices without an account, pe
 
 // ------------------------------------------------------------------------------------------------- storage
 
-/** The whole database, a JSON file with atomic writes. Version 2: email accounts (older databases are set aside). */
+/**
+ * The whole database, a JSON file with atomic writes. Version 2: email accounts (older databases are set aside).
+ * `readOnly`: only looking (the command line's list-users, which may run beside the server): nothing is written.
+ */
 export class Store {
-  constructor(dir) {
+  constructor(dir, { readOnly = false } = {}) {
     this.file = path.join(dir, 'db.json');
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
     this.data = null;
@@ -89,6 +92,7 @@ export class Store {
       this.data = null;
     }
     this.data ||= { version: 2, accounts: [], devices: [], computers: [] };
+    if (!readOnly) this.assignUsernames(dir);
     const keyFile = path.join(dir, 'secret.key');
     if (!fs.existsSync(keyFile)) fs.writeFileSync(keyFile, crypto.randomBytes(32).toString('hex'), { mode: 0o600 });
     const key = fs.readFileSync(keyFile, 'utf8').trim();
@@ -109,6 +113,48 @@ export class Store {
   }
   account(id) { return this.data.accounts.find(a => a.id === id); }
   accountByEmail(email) { const e = normalizeEmail(email); return this.data.accounts.find(a => a.email === e); }
+  accountByUsername(name) { const n = normalizeUsername(name); return this.data.accounts.find(a => a.username === n); }
+
+  /**
+   * Whether `name` is someone else's: an account's username, or a name held for 30 days after it was changed or its
+   * account was deleted (except for `accountId`, who may take back its own). Compared by look-alike skeleton.
+   */
+  usernameTaken(name, accountId, at = Date.now()) {
+    const sk = usernameSkeleton(name);
+    if (this.data.accounts.some(a => a.id !== accountId && a.username && usernameSkeleton(a.username) === sk)) return true;
+    return (this.data.usernameHolds || []).some(h => Date.parse(h.until) > at && !(accountId && h.accountId === accountId) && usernameSkeleton(h.name) === sk);
+  }
+
+  /** Holds a name nobody uses any more for 30 days, for `accountId` (null: its account was deleted). */
+  holdUsername(name, accountId, at = Date.now()) {
+    if (!name) return;
+    const holds = (this.data.usernameHolds || []).filter(h => Date.parse(h.until) > at && h.name !== name);
+    holds.push({ name, accountId, until: new Date(at + USERNAME_HOLD_DAYS * 86_400_000).toISOString() });
+    this.data.usernameHolds = holds;
+  }
+
+  /**
+   * Accounts made before usernames get one from their email (robin@example.com: "robin"), once, when the server
+   * starts. The file is copied aside first; nothing else in it changes, so an older server still runs on it.
+   */
+  assignUsernames(dir) {
+    const missing = this.data.accounts.filter(a => !a.username);
+    if (!missing.length) return;
+    if (fs.existsSync(this.file)) {
+      const backup = path.join(dir, `db.backup-${Date.now()}.json`);
+      fs.copyFileSync(this.file, backup);
+      log(`giving ${missing.length} account(s) a username; the database was copied to ${path.basename(backup)} first`);
+    }
+    // Every name in use or held, by look-alike form, kept as names are given out (one pass, however many accounts).
+    const taken = new Set([...this.data.accounts.filter(a => a.username).map(a => a.username),
+      ...(this.data.usernameHolds || []).filter(h => Date.parse(h.until) > Date.now()).map(h => h.name)].map(usernameSkeleton));
+    for (const a of missing) {
+      a.username = suggestUsername(a.email, n => taken.has(usernameSkeleton(n)));
+      a.usernameAuto = true;
+      taken.add(usernameSkeleton(a.username));
+    }
+    if (fs.existsSync(this.file)) this.save();
+  }
   device(id) { return this.data.devices.find(d => d.id === id); }
   computer(id) { return this.data.computers.find(c => c.id === id); }
 }
@@ -120,6 +166,72 @@ const randomId = (n = 9) => crypto.randomBytes(n).toString('base64url');
 const sha256Hex = s => crypto.createHash('sha256').update(s, 'utf8').digest('hex').toUpperCase(); // = hosts' HashToken
 /** 6 random digits, for codes sent by email. */
 const emailCode = () => String(crypto.randomInt(1_000_000)).padStart(6, '0');
+
+// ------------------------------------------------------------------------------------------------- usernames
+// The public name that tells people apart in sessions, shown everywhere as "name (email)". One form only: lowercase
+// a-z and 0-9, with single "_" or "." between them, 3-20 long, starting with a letter (so it never looks like a code).
+// Unique by look-alike skeleton: if "robin" exists, "rob_in", "rob.in" and "r0bin" are taken.
+// Names people pass themselves off with in support scams are reserved, and so is a short list of slurs.
+export const USERNAME_MIN = 3, USERNAME_MAX = 20;
+const USERNAME_HOLD_DAYS = 30;   // an old name stays its owner's this long
+const USERNAME_CHANGE_DAYS = 30; // and a chosen name can be changed again after this long
+const normalizeUsername = s => String(s ?? '').trim().toLowerCase();
+/** Look-alikes reduced to one form: 0 = o, 1 = i = l, rn = m, vv = w, cl = d; "_" and "." don't count. */
+export const usernameSkeleton = s => normalizeUsername(s).replace(/[._]/g, '')
+  .replace(/rn/g, 'm').replace(/vv/g, 'w').replace(/cl/g, 'd').replace(/0/g, 'o').replace(/[1i]/g, 'l');
+const RESERVED_NAMES = new Set(['admin', 'administrator', 'root', 'system', 'sysadmin', 'support', 'help', 'helpdesk', 'headroom',
+  'official', 'staff', 'team', 'mod', 'moderator', 'security', 'guest', 'guests', 'anonymous', 'everyone', 'everybody', 'nobody',
+  'someone', 'somebody', 'anybody', 'me', 'you', 'user', 'users', 'null', 'undefined', 'api', 'www', 'mail', 'email', 'noreply',
+  'abuse', 'postmaster', 'webmaster', 'hostmaster', 'billing', 'account', 'accounts', 'login', 'signin', 'signup', 'settings',
+  'server', 'viewer', 'host', 'relay', 'owner', 'unknown', 'operator', 'service'].map(usernameSkeleton));
+const RESERVED_PARTS = ['headroom', 'support', 'admin', 'official', 'staff', 'security', 'helpdesk', 'moderator', 'microsoft',
+  'apple', 'windows', 'google', 'amazon', 'paypal', 'bank'].map(usernameSkeleton);
+// Slurs, ROT13 so the source doesn't spell them out: the long ones anywhere in a name, the short ones as the whole name.
+const rot13 = s => s.replace(/[a-z]/g, c => String.fromCharCode((c.charCodeAt(0) - 84) % 26 + 97));
+const SLUR_PARTS = ['avttre', 'avttn', 'snttbg', 'ergneq', 'genaal', 'puvax', 'xvxr', 'encvfg', 'uvgyre', 'jrgonpx'].map(w => usernameSkeleton(rot13(w)));
+const SLUR_NAMES = new Set(['sntf', 'snt', 'fcvp', 'fyhg', 'juber', 'anmv', 'qlxr', 'tbbx', 'phag'].map(w => usernameSkeleton(rot13(w))));
+
+/** What's wrong with a username's form, or null. (Reserved names are refused as "not available", like taken ones.) */
+export function usernameProblem(name) {
+  const n = normalizeUsername(name);
+  if (n.length < USERNAME_MIN) return `Use at least ${USERNAME_MIN} characters.`;
+  if (n.length > USERNAME_MAX) return `Use at most ${USERNAME_MAX} characters.`;
+  if (!/^[a-z]/.test(n)) return 'Start with a letter.';
+  if (/[^a-z0-9._]/.test(n)) return 'Use only letters a–z, digits, and _ or . between them.';
+  if (/[._]{2}|[._]$/.test(n)) return 'Put _ and . only between letters or digits, one at a time.';
+  return null;
+}
+/** A name nobody may take: system names, names people impersonate, slurs. */
+export function usernameReserved(name) {
+  const sk = usernameSkeleton(name);
+  return RESERVED_NAMES.has(sk) || SLUR_NAMES.has(sk) || RESERVED_PARTS.some(p => sk.includes(p)) || SLUR_PARTS.some(p => sk.includes(p));
+}
+/**
+ * A username for an account that hasn't chosen one: its email's name part, made to fit (robin@example.com: "robin";
+ * "Ann.Lee+work@x.org": "ann.lee"), with a number when that's taken ("robin2"); "user" and 4 digits when nothing of the
+ * email fits the rules (all digits, too short, reserved).
+ */
+export function suggestUsername(email, taken = () => false, random = () => crypto.randomInt(10_000)) {
+  const fits = n => !usernameProblem(n) && !usernameReserved(n);
+  const base = String(email || '').split('@')[0].split('+')[0].toLowerCase()
+    .replace(/[^a-z0-9._]+/g, '_').replace(/[._]{2,}/g, m => m[0]).replace(/^[^a-z]+/, '')
+    .slice(0, USERNAME_MAX).replace(/[._]+$/, '');
+  if (fits(base)) {
+    if (!taken(base)) return base;
+    for (let i = 2; i < 1000; i++) {
+      const name = base.slice(0, USERNAME_MAX - String(i).length).replace(/[._]+$/, '') + i;
+      if (fits(name) && !taken(name)) return name;
+    }
+  }
+  for (let i = 0; ; i++) {
+    const name = 'user' + String(i < 50 ? random() : crypto.randomInt(1_000_000)).padStart(4, '0');
+    if (!taken(name)) return name;
+  }
+}
+/** The seed every client draws a person's picture from: stable for the account, and not its id. */
+const avatarSeed = a => crypto.createHash('sha256').update(`headroom-avatar|${a.id}`).digest('hex').slice(0, 16);
+/** Who a signed-in person is, as shown to the computer they reach and everyone in its sessions. */
+const personJson = a => ({ name: a.username, email: a.email, avatar: avatarSeed(a) });
 
 // ------------------------------------------------------------------------------------------------- crypto
 
@@ -255,7 +367,7 @@ function totpVerify(account, code) {
  */
 class Limiter {
   constructor() { this.failures = new Map(); this.recent = []; }
-  static free(key) { return key.startsWith('mail-from:') ? 20 : 5; }
+  static free(key) { return key.startsWith('mail-from:') || key.startsWith('username') ? 20 : 5; }
   retryAfter(...keys) {
     const now = Date.now();
     for (const k of keys) {
@@ -584,7 +696,7 @@ export class Relay {
 
   /**
    * Asks the device for a tunnel; resolves with it (a duplex byte stream). `meta` tells the device who is coming:
-   * their address and country, and whether they came with a guest code.
+   * their address and country, whether they came with a guest code, and (signed in, with a ticket) who they are.
    */
   openTunnel(relayId, meta = {}, timeoutMs = 10_000) {
     const h = this.hosts.get(relayId);
@@ -609,7 +721,7 @@ export class Relay {
           resolve(link);
         },
       });
-      h.link.sendText(JSON.stringify({ t: 'open', id: nonce, client: meta.ip, country: meta.country || undefined, guest: !!meta.guest }));
+      h.link.sendText(JSON.stringify({ t: 'open', id: nonce, client: meta.ip, country: meta.country || undefined, guest: !!meta.guest, user: meta.user || undefined }));
     });
   }
 
@@ -629,6 +741,7 @@ export function createApp({ store, now = () => Date.now(), mail = sendMail }) {
   const limiter = new Limiter();
   const relay = new Relay();
   const pendingTotp = new Map(); // accountId -> secret awaiting verification
+  const tickets = new Map();     // join ticket -> { accountId, expires } (POST /api/account/ticket)
   // Codes sent by email, kept in memory only: an unverified sign-up never becomes an account.
   const pending = new Map();     // `${kind}:${email or accountId}` -> { codeHash, expires, attempts, ... }
   const devMailbox = new Map();  // DEV_MAIL: email -> last message
@@ -675,7 +788,19 @@ export function createApp({ store, now = () => Date.now(), mail = sendMail }) {
     return { dev, token };
   }
 
-  const accountJson = a => ({ id: a.id, email: a.email, totpEnabled: !!a.totpEnabled });
+  /** When a chosen username can be changed again (null: now; a name the server picked can be changed at once). */
+  const usernameChangeAfter = a => {
+    const t = !a.usernameAuto && Date.parse(a.usernameChanged || '');
+    return t && t + USERNAME_CHANGE_DAYS * 86_400_000 > now() ? new Date(t + USERNAME_CHANGE_DAYS * 86_400_000).toISOString() : null;
+  };
+  /** Choosing the name the server picked, in the hour after signing up, needs no password again. */
+  const justSignedUp = a => !!a.usernameAuto && now() - Date.parse(a.created) < 3600_000;
+  const accountJson = a => ({
+    id: a.id, email: a.email, username: a.username, avatar: avatarSeed(a), usernameAuto: !!a.usernameAuto,
+    usernameChangeAfter: usernameChangeAfter(a), usernameNeedsPassword: !justSignedUp(a), totpEnabled: !!a.totpEnabled,
+  });
+  /** A new account's username, until its owner picks one (right after the emailed code). */
+  const newUsername = email => suggestUsername(email, n => store.usernameTaken(n, null, now()));
 
   const deviceJson = (d, current) => ({
     id: d.id, kind: d.kind, name: d.name, platform: d.platform, created: d.created, lastSeen: d.lastSeen,
@@ -821,9 +946,9 @@ export function createApp({ store, now = () => Date.now(), mail = sendMail }) {
       takeCode(req, `signup:${email}`, body.code);
       const password = await hashPassword(body.password);
       if (store.accountByEmail(email)) fail(409, 'exists', { message: 'That email already has an account. Sign in instead.' });
-      const account = { id: randomId(), email, password, created: new Date(now()).toISOString(), totpEnabled: false };
+      const account = { id: randomId(), email, username: newUsername(email), usernameAuto: true, password, created: new Date(now()).toISOString(), totpEnabled: false };
       store.data.accounts.push(account);
-      audit(`account created: ${email}`);
+      audit(`account created: ${email} (${account.username})`);
       return signIn(req, account, body, 'viewer', { alert: false });
     },
 
@@ -958,6 +1083,50 @@ export function createApp({ store, now = () => Date.now(), mail = sendMail }) {
       return { ok: true, email: account.email };
     },
 
+    // Choosing a username. Checked only when saved, only signed in, 20 tries an hour per account and per network
+    // address, and every refusal of a name someone has (or held, or reserved) reads the same: nothing to probe with.
+    // The name the server picked can be replaced at once (and without the password in the hour after signing up);
+    // after that a change needs the password and waits 30 days from the last one, and the old name stays its owner's
+    // for 30 days (going back to it is always allowed).
+    'POST /api/account/username': async (req) => {
+      const { account } = authenticate(req, 'viewer');
+      const body = await readJson(req);
+      const keys = ['username:' + account.id, 'username-from:' + clientIp(req)];
+      throttle(req, ...keys);
+      limiter.note(...keys);
+      const name = normalizeUsername(body.username);
+      if (name === account.username) return { ok: true, account: accountJson(account) };
+      const problem = usernameProblem(name);
+      if (problem) fail(400, 'bad-username', { message: problem });
+      const goingBack = (store.data.usernameHolds || []).some(h => h.accountId === account.id && h.name === name && Date.parse(h.until) > now());
+      const fresh = justSignedUp(account);
+      if (!fresh) await confirmPassword(req, account, body.password);
+      const after = usernameChangeAfter(account);
+      if (after && !goingBack) fail(403, 'too-soon', { message: `You can change your username again on ${new Date(after).toUTCString().slice(5, 16)}.`, retryAt: after });
+      if (usernameReserved(name) || store.usernameTaken(name, account.id, now())) fail(409, 'unavailable', { message: 'That username isn\'t available.' });
+      const old = account.username;
+      store.holdUsername(old, account.id, now());
+      store.data.usernameHolds = store.data.usernameHolds.filter(h => h.name !== name);
+      account.username = name;
+      if (!goingBack) account.usernameChanged = new Date(now()).toISOString();
+      account.usernameAuto = false;
+      store.save();
+      audit(`${account.email} changed their username from ${old || '-'} to ${name}`);
+      if (!fresh) send(account.email, 'Your Headroom username was changed', `Your Headroom username is now ${name} (it was ${old}).\n\nIf this wasn't you, change your password right away.\n\n${site()}`);
+      return { ok: true, account: accountJson(account) };
+    },
+
+    // Entering someone's code while signed in: a one-time ticket the relay redeems on the way to that computer, so it
+    // learns who is asking (username, email, picture) from the relay itself, never from the browser. It's taken out of
+    // the address before it's passed on, works once, and only for two minutes.
+    'POST /api/account/ticket': (req) => {
+      const { account } = authenticate(req, 'viewer');
+      if (tickets.size > 10_000) for (const [k, v] of tickets) if (v.expires < now()) tickets.delete(k);
+      const ticket = crypto.randomBytes(24).toString('base64url');
+      tickets.set(ticket, { accountId: account.id, expires: now() + 120_000 });
+      return { ticket };
+    },
+
     'POST /api/account/delete': async (req) => {
       const { account } = authenticate(req, 'viewer');
       const body = await readJson(req);
@@ -965,6 +1134,7 @@ export function createApp({ store, now = () => Date.now(), mail = sendMail }) {
       for (const d of store.data.devices.filter(d => d.accountId === account.id)) removeDevice(d);
       store.data.computers = store.data.computers.filter(c => c.accountId !== account.id);
       store.data.accounts = store.data.accounts.filter(a => a.id !== account.id);
+      store.holdUsername(account.username, null, now()); // nobody can be them for the next 30 days
       store.save();
       audit(`account deleted: ${account.email}`);
       send(account.email, 'Your Headroom account was deleted', `Your Headroom account and its list of devices were deleted.\n\n${site()}`);
@@ -1019,7 +1189,8 @@ export function createApp({ store, now = () => Date.now(), mail = sendMail }) {
       const devices = store.data.devices
         .filter(d => d.accountId === account.id && d.kind === 'viewer')
         .map(d => ({ id: d.id, name: d.name, tokenHash: sha256Hex(computerToken(store, d, c)), viewOnly: !!d.viewOnly }));
-      return { computerId: c.id, account: { id: account.id, email: account.email }, devices, interval: HEARTBEAT_S };
+      // Who owns it (its sessions show them as "username (email)", with their picture).
+      return { computerId: c.id, account: { id: account.id, ...personJson(account) }, devices, interval: HEARTBEAT_S };
     },
   };
 
@@ -1061,7 +1232,7 @@ export function createApp({ store, now = () => Date.now(), mail = sendMail }) {
       if (!RELAY) return { error: [404, 'relay-off'] };
       if (!RELAYED_PATHS.test(rest)) return { error: [403, 'not-relayed', 'Only sessions and file transfers go through the relay.'] };
       if (!relay.online(relayId)) return { error: [503, 'offline', 'That device isn\'t connected right now.'] };
-      return { relayId, path: rest + url.search };
+      return { relayId, path: rest + withoutTicket(url) };
     }
     m = /^\/c\/(\d{4})(\/.*)?$/.exec(url.pathname);
     if (!m) return null;
@@ -1076,8 +1247,24 @@ export function createApp({ store, now = () => Date.now(), mail = sendMail }) {
       limiter.fail(key); // finding valid codes by trying is throttled (per address, and overall)
       return { error: [404, 'bad-code', 'That code isn\'t valid. Check it, or ask for a new one.'] };
     }
-    return { relayId, path: rest + url.search, guest: true };
+    // Signed in: a one-time ticket says who is asking (POST /api/account/ticket). The computer hears it from here, in
+    // the tunnel's "open" message; the ticket itself never reaches it. (A bad or used one: they come as a guest.)
+    let user = null;
+    const ticket = url.searchParams.get('ticket');
+    if (ticket) {
+      const t = tickets.get(ticket);
+      tickets.delete(ticket);
+      const account = t && t.expires > now() && store.account(t.accountId);
+      if (account && !account.disabled) user = personJson(account);
+    }
+    return { relayId, path: rest + withoutTicket(url), guest: true, user };
   }
+  /** The query string as it came, without any ticket (the rest byte for byte: file names in it stay as they were). */
+  const withoutTicket = url => {
+    if (!url.searchParams.has('ticket')) return url.search;
+    const kept = url.search.slice(1).split('&').filter(p => decodeURIComponent(p.split('=')[0]) !== 'ticket').join('&');
+    return kept ? `?${kept}` : '';
+  };
 
   const countryOf = req => { const c = TRUST_PROXY ? str(req.headers['cf-ipcountry'], 8) : ''; return c && c !== 'XX' && c !== 'T1' ? c : ''; };
 
@@ -1103,7 +1290,7 @@ export function createApp({ store, now = () => Date.now(), mail = sendMail }) {
     const ip = clientIp(req);
     let tunnel;
     try {
-      tunnel = await relay.openTunnel(target.relayId, { ip, country: countryOf(req), guest: !!target.guest });
+      tunnel = await relay.openTunnel(target.relayId, { ip, country: countryOf(req), guest: !!target.guest, user: target.user });
     } catch (e) {
       const body = JSON.stringify({ error: e.status === 504 ? 'timeout' : 'offline', message: e.message });
       res.writeHead(e.status || 502, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
@@ -1182,7 +1369,7 @@ export function createApp({ store, now = () => Date.now(), mail = sendMail }) {
       if (target && proto === 'websocket') {
         if (target.error) return rawResponse(socket, target.error[0], 'Error', {}, JSON.stringify({ error: target.error[1], message: target.error[2] }));
         const ip = clientIp(req);
-        const tunnel = await relay.openTunnel(target.relayId, { ip, country: countryOf(req), guest: !!target.guest }).catch(e => { rawResponse(socket, e.status || 502, 'Unavailable'); return null; });
+        const tunnel = await relay.openTunnel(target.relayId, { ip, country: countryOf(req), guest: !!target.guest, user: target.user }).catch(e => { rawResponse(socket, e.status || 502, 'Unavailable'); return null; });
         if (!tunnel) return;
         const lines = [`GET ${target.path} HTTP/1.1`, 'Host: relay', 'Connection: Upgrade', 'Upgrade: websocket'];
         for (const [k, v] of Object.entries(forwardHeaders(req, ip, target.guest))) lines.push(`${k}: ${v}`);
@@ -1319,14 +1506,15 @@ function runningServer() {
 }
 
 async function cli(cmd, args) {
-  const changes = ['add-user', 'reset-password', 'reset-2fa', 'disable-user', 'enable-user', 'delete-user'];
+  const changes = ['add-user', 'set-username', 'reset-password', 'reset-2fa', 'disable-user', 'enable-user', 'delete-user'];
   // A running server would overwrite changes made here with its in-memory copy: refuse instead.
   if (changes.includes(cmd) && runningServer()) {
     console.log('The account server is running on this data directory. Stop it first (e.g. sudo systemctl stop headroom-accounts),');
     console.log('run this again, then start it.');
     return 1;
   }
-  const store = new Store(DATA_DIR);
+  // Changes run only while the server is stopped (above); anything else may run beside it, so it writes nothing.
+  const store = new Store(DATA_DIR, { readOnly: !changes.includes(cmd) });
   const email = normalizeEmail(args[0]);
   const account = email && store.accountByEmail(email);
   if (changes.includes(cmd) && cmd !== 'add-user' && !account) { console.log(email ? 'No account with that email.' : `usage: ${cmd} <email>`); return 1; }
@@ -1339,17 +1527,33 @@ async function cli(cmd, args) {
       if (pw === null) { console.log('The passwords don\'t match. Nothing changed.'); return 1; }
       const problem = await passwordProblem(pw, email.split('@')[0]);
       if (problem) { console.log(problem); return 1; }
-      store.data.accounts.push({ id: randomId(), email, password: await hashPassword(pw), created: new Date().toISOString(), totpEnabled: false });
+      const username = suggestUsername(email, n => store.usernameTaken(n, null));
+      store.data.accounts.push({ id: randomId(), email, username, usernameAuto: true, password: await hashPassword(pw), created: new Date().toISOString(), totpEnabled: false });
       store.save();
-      audit(`account created from the command line: ${email}`);
-      console.log(`Created ${email}.`);
+      audit(`account created from the command line: ${email} (${username})`);
+      console.log(`Created ${email}, username ${username}.`);
+      return 0;
+    }
+    case 'set-username': {
+      // The operator's rename (an offensive or misleading name): any name of the right form that nobody else has.
+      const name = normalizeUsername(args[1]);
+      const problem = usernameProblem(name);
+      if (problem) { console.log(args[1] ? problem : 'usage: set-username <email> <name>'); return 1; }
+      if (store.usernameTaken(name, account.id)) { console.log('Someone else has that username (or held it in the last 30 days).'); return 1; }
+      const old = account.username;
+      store.holdUsername(old, null); // never given back to them by the hold
+      store.data.usernameHolds = store.data.usernameHolds.filter(h => h.name !== name);
+      Object.assign(account, { username: name, usernameAuto: false, usernameChanged: new Date().toISOString() });
+      store.save();
+      audit(`username of ${email} changed from ${old} to ${name} from the command line`);
+      console.log(`${email} is now ${name}.`);
       return 0;
     }
     case 'list-users':
       for (const a of store.data.accounts) {
         const devs = store.data.devices.filter(d => d.accountId === a.id);
         const n = devs.filter(d => d.kind === 'computer').length;
-        console.log(`${a.email.padEnd(40)} ${n} device(s), ${devs.length - n} sign-in(s)${a.totpEnabled ? ', 2FA on' : ''}${a.disabled ? ', DISABLED' : ''}`);
+        console.log(`${a.email.padEnd(40)} ${String(a.username || '').padEnd(21)} ${n} device(s), ${devs.length - n} sign-in(s)${a.totpEnabled ? ', 2FA on' : ''}${a.disabled ? ', DISABLED' : ''}`);
       }
       return 0;
     case 'reset-password': {
@@ -1390,12 +1594,13 @@ async function cli(cmd, args) {
       store.data.devices = store.data.devices.filter(d => d.accountId !== account.id);
       store.data.computers = store.data.computers.filter(c => c.accountId !== account.id);
       store.data.accounts = store.data.accounts.filter(a => a.id !== account.id);
+      store.holdUsername(account.username, null);
       store.save();
       audit(`${email} deleted from the command line`);
       console.log('Deleted, with its devices and sign-ins.');
       return 0;
     default:
-      console.log('commands: list-users | add-user <email> | reset-password <email> | reset-2fa <email> | disable-user <email> | enable-user <email> | delete-user <email>');
+      console.log('commands: list-users | add-user <email> | set-username <email> <name> | reset-password <email> | reset-2fa <email> | disable-user <email> | enable-user <email> | delete-user <email>');
       return cmd ? 1 : 0;
   }
 }

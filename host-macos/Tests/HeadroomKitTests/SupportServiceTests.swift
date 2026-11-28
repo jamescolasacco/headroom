@@ -39,6 +39,30 @@ final class SupportServiceTests: XCTestCase {
         XCTAssertTrue(waiting.isEmpty)
     }
 
+    func testASignedInGuestIsListedAsTheRelaySaidAndKeptForTheirSession() {
+        let answered = expectation(description: "accepted")
+        let bob = Person(name: "bob", email: "bob@example.com", avatar: "0123456789abcdef", verified: true, guest: true)
+        SupportService.shared.requestApproval(name: bob.name, ip: "192.0.2.7", country: nil, person: bob) { _ in answered.fulfill() }
+        guard let r = waiting.first(where: { $0["name"] as? String == "bob" }), let id = r["id"] as? String else { return XCTFail("not listed") }
+        XCTAssertEqual(r["label"] as? String, "bob (bob@example.com)")
+        XCTAssertEqual((r["person"] as? JSONObject)?["verified"] as? Bool, true)
+        XCTAssertTrue(SupportService.shared.decide(id: id, accept: true, viewOnly: false, files: false, clipboard: false))
+        wait(for: [answered], timeout: 2)
+        let (dev, _) = SupportService.shared.startSession(name: bob.name, decision: .init(viewOnly: false, files: false, clipboard: false), ip: nil, person: bob)
+        XCTAssertEqual(SupportService.shared.person(dev.id), bob, "a reconnect with the resume key is still them")
+        SupportService.shared.revoke(dev.id)
+    }
+
+    func testATypedNameIsAGuest() {
+        let answered = expectation(description: "declined")
+        SupportService.shared.requestApproval(name: "Alex", ip: nil, country: nil) { _ in answered.fulfill() }
+        guard let r = waiting.first(where: { $0["name"] as? String == "Alex" }), let id = r["id"] as? String else { return XCTFail("not listed") }
+        XCTAssertEqual(r["label"] as? String, "Alex (Guest)")
+        XCTAssertEqual((r["person"] as? JSONObject)?["verified"] as? Bool, false)
+        SupportService.shared.decide(id: id, accept: false, viewOnly: false, files: false, clipboard: false)
+        wait(for: [answered], timeout: 2)
+    }
+
     func testAnsweringStillWorksWhileRunning() {
         let answered = expectation(description: "accepted")
         var decision: SupportService.Decision?

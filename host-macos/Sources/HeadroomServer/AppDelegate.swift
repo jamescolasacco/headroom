@@ -198,10 +198,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         let ids = Dictionary(uniqueKeysWithValues: st.viewers.map { ($0.id, $0) })
         if !firstPoll && st.notifyOnConnect {
             for v in st.viewers where knownViewers[v.id] == nil {
-                notify(v.guest ? "“\(v.device)” (guest) connected" : "\(v.device) connected", "From \(v.address). Click Stop in the bar at the top of the screen to end it.")
+                let from = [v.browser, v.address].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
+                notify("\(v.label) joined", "\(from.isEmpty ? "" : "From \(from). ")Click Stop in the bar at the top of the screen to end it.")
             }
             for (id, v) in knownViewers where ids[id] == nil {
-                notify("\(v.device) disconnected", "The remote session ended.")
+                notify("\(v.label) left", "The remote session ended.")
             }
         } else if firstPoll && !st.signedIn && launchedAtLogin {
             notify("Headroom is running", "Open Headroom Server from the menu bar to sign in, or to let someone connect with a code.")
@@ -221,7 +222,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         } else {
             statusItem.button?.toolTip = switch st.viewers.count {
             case 0: needsPermission ? "Headroom Server — needs permission" : "Headroom Server — ready (\(st.hostName))"
-            case 1: "Headroom — \(st.viewers[0].device) connected"
+            case 1: "Headroom — \(st.viewers[0].label) connected"
             default: "Headroom — \(st.viewers.count) viewers connected"
             }
         }
@@ -242,11 +243,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             let a = NSAlert()
-            a.messageText = "“\(r.name)” wants to connect to this Mac"
+            a.messageText = "\(r.label) wants to connect to this Mac"
             var from = [String]()
             if let c = r.country { from.append("\(Locale.current.localizedString(forRegionCode: c) ?? c) (approximate)") }
             if !r.address.isEmpty { from.append(r.address) }
-            a.informativeText = "They entered your code. The name is what they typed — it isn't verified"
+            a.informativeText = (r.verified ? "They entered your code signed in to Headroom: that username and email are theirs"
+                                            : "They entered your code. The name is what they typed — it isn't verified")
                 + (from.isEmpty ? "." : ". From \(from.joined(separator: " · ")).")
                 + "\n\nOnly accept if you know this person and asked for their help. Scammers call pretending to be support and ask for codes."
                 + "\n\nAccept lets them see and control your screen; View Only lets them watch. Stop any time from the bar at the top of the screen. No answer in 2 minutes declines."
@@ -361,7 +363,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
             NSApp.activate(ignoringOtherApps: true)
             let a = NSAlert()
             a.messageText = "Restart to update to \(v)?"
-            a.informativeText = "Headroom Server restarts, which ends the session with \(st.viewers.map(\.device).joined(separator: ", ")). They can connect again once it's back, in a few seconds."
+            a.informativeText = "Headroom Server restarts, which ends the session with \(st.viewers.map(\.label).joined(separator: ", ")). They can connect again once it's back, in a few seconds."
             a.alertStyle = .warning
             a.addButton(withTitle: "Restart and Update")
             a.addButton(withTitle: "Cancel")
@@ -409,7 +411,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         let header: String
         if let st {
             header = st.stopped ? "Stopped — nobody can connect"
-                : st.viewers.isEmpty ? (st.online ? "Ready — nobody connected" : "Connecting to Headroom…") : st.viewers.map(\.device).joined(separator: ", ") + " connected"
+                : st.viewers.isEmpty ? (st.online ? "Ready — nobody connected" : "Connecting to Headroom…") : st.viewers.map(\.label).joined(separator: ", ") + " connected"
         } else {
             header = engine.userStopped ? "Server stopped" : "Server not running"
         }

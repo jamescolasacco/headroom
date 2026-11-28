@@ -17,10 +17,12 @@ Headroom Viewer on the same network connects to a computer directly instead.
    again (`X-Headroom-Relay-Id`/`X-Headroom-Relay-Key`), so a guest it accepted can resume after a network change or
    a relay restart; it is reachable only with codes; at most 5 such computers per network address).
 2. For each viewer connection, the relay sends `{"t":"open","id":<nonce>,"client":<address>,"country":<cc>,
-   "guest":<bool>}`; the computer opens a tunnel WebSocket to `/api/relay/tunnel/<nonce>` whose binary messages
-   carry the viewer's bytes, and serves it like a direct connection (marked as relayed: never local).
+   "guest":<bool>,"user":{name,email,avatar}}` (`user` only for someone signed in who came with a code and a valid
+   one-time ticket, [ACCOUNTS.md](ACCOUNTS.md#usernames)); the computer opens a tunnel WebSocket to
+   `/api/relay/tunnel/<nonce>` whose binary messages carry the viewer's bytes, and serves it like a direct connection
+   (marked as relayed: never local).
 3. The relay adds `X-Headroom-Client`, `X-Headroom-Country` and `X-Headroom-Guest` to forwarded requests and
-   drops any the viewer sent.
+   drops any the viewer sent. A `ticket` in the address is taken out before the request is passed on.
 
 ## What can go through it
 
@@ -38,8 +40,9 @@ settings window, its API or anything else — the computer enforces the same lis
 - **Guessing:** unknown slots are throttled per address (5 free tries, then exponential) and overall; on a real
   slot, 5 wrong secret digits make the computer withdraw the code. Codes only work through the relay's code path,
   not directly.
-- **Accepting:** the computer always asks: "“name” wants to connect", with the name labelled as not verified, the
-  approximate location (country) and address, and a warning about support scams. **Accept**, **View only** or
+- **Accepting:** the computer always asks: "Alex (Guest) wants to connect", with the name labelled as not verified
+  (someone signed in: "bob (bob@example.com) wants to connect", their username and email vouched for by the relay),
+  the approximate location (country) and address, and a warning about support scams. **Accept**, **View only** or
   **Decline**; *Let them transfer files* and *Share clipboard* start unticked. No answer in 2 minutes declines.
   At most 3 people can wait at once; accepting one declines the others.
 - **During the session:** a bar at the top of the screen shows who is connected, with **Stop**. In the window

@@ -1,7 +1,8 @@
 // Headroom web client — entry point. Signed out: "Got a code?" and sign in / create account. Signed in: your
 // devices (every device that has signed in with Headroom Server) and your Account page. Then sessions.
 import { Session } from './session.js';
-import { h, svg, dialog, toast, announce, field, busy, nextId, plural, trackWindowFront } from './ui/dom.js';
+import { h, svg, dialog, confirmAction, toast, announce, field, busy, nextId, plural, trackWindowFront } from './ui/dom.js';
+import { avatar, accountPerson, personLabel, usernameProblem, normalizeUsername, typedNameProblem, USERNAME_MAX } from './ui/people.js';
 import { I } from './ui/icons.js';
 import { lightOf } from './ui/light.js';
 import { qrSvg } from './qr.js';
@@ -64,9 +65,13 @@ async function main() {
   return hash;
 }
 
+let identityAt = 0; // when this sign-in last asked who it is (username, picture)
 async function refreshAccount() {
-  if (!Account.loadAccount()) return;
+  const acct = Account.loadAccount();
+  if (!acct) return;
   const before = snapshot();
+  // A username chosen on another device, or a sign-in from before usernames: every few minutes, and at once if unknown.
+  if (!acct.username || Date.now() - identityAt > 5 * 60_000) { identityAt = Date.now(); await Account.refreshMe(); }
   const a = await Account.refreshComputers();
   if (a === undefined) return; // signed out (or in again) here meanwhile
   if (!a) {
@@ -76,7 +81,10 @@ async function refreshAccount() {
   }
   if (!session && snapshot() !== before) renderHome();
 }
-const snapshot = () => JSON.stringify([Account.loadAccount()?.error, Account.accountHosts().map(x => [x.id, x.name, x.online, x.relayOnline, x.lastSeen])]);
+const snapshot = () => {
+  const a = Account.loadAccount();
+  return JSON.stringify([a?.error, a?.username, a?.avatar, a?.email, Account.accountHosts().map(x => [x.id, x.name, x.online, x.relayOnline, x.lastSeen])]);
+};
 
 // ---------------------------------------------------------------------------------------------- updates
 
@@ -103,9 +111,13 @@ function renderHome() {
   const chip = $('account-chip');
   chip.hidden = !acct;
   if (acct) {
-    chip.replaceChildren(svg(I.user, 16), h('span', {}, acct.email), ...(acct.error ? [h('span', { class: 'chip-note' }, '· offline')] : []));
-    chip.setAttribute('aria-label', `Account: ${acct.email}${acct.error ? ' (offline)' : ''}`);
-    chip.title = acct.email; // the chip cuts a long email short
+    // Your picture and username (an account server older than usernames: the person icon and your email).
+    const name = acct.username || acct.email;
+    chip.replaceChildren(acct.avatar ? avatar(accountPerson(acct), 28) : svg(I.user, 16), h('span', { class: 'chip-name' }, name),
+      ...(acct.error ? [h('span', { class: 'chip-note' }, '· offline')] : []));
+    chip.classList.toggle('with-picture', !!acct.avatar);
+    chip.setAttribute('aria-label', `Account: ${name}${acct.error ? ' (offline)' : ''}`);
+    chip.removeAttribute('title');
     chip.onclick = () => accountPage();
     $('signin-slot').replaceChildren();
     renderDevices(acct);
@@ -355,6 +367,10 @@ const errorText = ex => {
  */
 function codeForm({ inline = false, code = '', onDone } = {}) {
   const err = formError();
+  // Signed in here: you come as yourself, "robin (robin@example.com)", which the computer hears from the relay (a
+  // one-time ticket), not from this page. Signed out: the name you type, shown there as "Name (Guest)".
+  const acct = Account.loadAccount();
+  const me = !inline && acct?.username && acct.server === server ? accountPerson(acct) : null;
   const codeIn = h('input', {
     type: 'text', inputmode: 'numeric', autocomplete: 'off', name: 'guest-code', placeholder: '123 456 789', class: 'code-input',
     value: Account.prettyCode(code), spellcheck: 'false',
@@ -369,7 +385,8 @@ function codeForm({ inline = false, code = '', onDone } = {}) {
   const [nameLabel, , nameHint, nameErr] = nameField.nodes;
   const codeRow = h('div', { class: 'code-row' }, codeIn, submit);
   const nameRow = h('div', { class: 'code-row' }, nameIn);
-  const nameWrap = inline ? h('div', { hidden: true }, nameLabel, nameRow, nameHint, nameErr) : h('div', {}, ...nameField.nodes);
+  const nameWrap = me ? h('div', { class: 'appear-as' }, h('p', {}, 'You\'ll appear as'), h('p', { class: 'appear-who' }, avatar(me, 28), h('b', {}, personLabel(me))))
+    : inline ? h('div', { hidden: true }, nameLabel, nameRow, nameHint, nameErr) : h('div', {}, ...nameField.nodes);
   // The name appears once you start on the code, and Connect moves down to follow it: code, name, Connect.
   const revealName = () => {
     if (!nameWrap.hidden) return;
@@ -388,33 +405,39 @@ function codeForm({ inline = false, code = '', onDone } = {}) {
     if (why) { err.textContent = why; return; }
     const c = codeIn.value.replace(/\D/g, '');
     if (c.length !== 9) { codeField.error('Enter all 9 digits of the code.'); codeIn.focus(); return; }
-    const name = nameIn.value.trim();
+    const name = me ? acct.username : nameIn.value.trim();
     // They decide whether to let you in by this name, so it's needed (never this browser's own name).
-    if (!name) { if (inline) revealName(); nameField.error('Enter your name, so they know who\'s asking.'); nameIn.focus(); return; }
+    if (!me && !name) { if (inline) revealName(); nameField.error('Enter your name, so they know who\'s asking.'); nameIn.focus(); return; }
+    const badName = me ? '' : typedNameProblem(name);
+    if (badName) { if (inline) revealName(); nameField.error(badName); nameIn.focus(); return; }
     const restore = busy(submit, 'Connecting…');
     if (!restore) return;
     try {
       const { url, info: hi } = await Account.lookUpCode(server, c);
-      pref('headroom.guestName', name);
+      // The ticket is used by the first connection; while they decide, a fresh one waits for a reconnect (session.js).
+      const ticket = me ? await Account.joinTicket(acct).catch(() => null) : null;
+      if (!me) pref('headroom.guestName', name);
       onDone?.();
       codeIn.value = '';
       // A one-off: nothing is saved. Once accepted, the session continues with a key only it holds.
       connect({
         id: `guest:${c.slice(0, 4)}`, hostId: hi.host?.id, name: hi.host?.name || 'Remote computer', os: hi.host?.os, url, online: true,
-        support: { code: c, name },
+        support: { code: c, name }, ...(me ? { ticket, refreshTicket: () => Account.joinTicket(acct) } : {}),
       });
     } catch (ex) {
       if (/code/i.test(ex.message)) { codeField.error(ex.message); codeIn.focus(); } else err.textContent = ex.message;
     } finally { restore(); }
   });
-  form.focusFirst = () => (code ? (nameIn.value ? submit : nameIn) : codeIn).focus();
+  /** Where to start: the code; with a code from a link, the name (or Connect, when that's known too). */
+  form.firstField = () => (code ? (me || nameIn.value ? submit : nameIn) : codeIn);
+  form.focusFirst = () => form.firstField().focus();
   return form;
 }
 
 function codeFlow(code = '') {
   return dialog((dlg, done) => {
     const form = codeForm({ code, onDone: () => done(true) });
-    (code ? (form.querySelector('input[name=name]').value ? form.querySelector('button[type=submit]') : form.querySelector('input[name=name]')) : form.querySelector('.code-input')).autofocus = true;
+    form.firstField().autofocus = true;
     dlg.append(form);
   });
 }
@@ -560,7 +583,9 @@ function signUpStep(show, { email = '' } = {}) {
       await Account.signUp(server, { email: em, password: pass.value, turnstile: await check.token() });
       show(codeStep, {
         email: em, kind: 'signup', title: 'Check your email', what: 'to finish creating your account', button: 'Create account',
-        run: code => Account.confirmSignUp(server, { email: em, code, password: pass.value, deviceName: deviceLabel(), platform: platformId() }).then(signedIn),
+        // The account exists now, with a username picked from the email: next, choose your own (or keep that one).
+        run: code => Account.confirmSignUp(server, { email: em, code, password: pass.value, deviceName: deviceLabel(), platform: platformId() })
+          .then(a => (a.username ? show(usernameStep) : signedIn())),
         back: () => show(signUpStep, { email: em }),
       });
     } catch (ex) {
@@ -618,6 +643,41 @@ function forgotStep(show, { email = '' } = {}) {
     } catch (ex) {
       if (ex.body?.error === 'bad-email') { emailF.error(errorText(ex)); emailIn.focus(); } else err.textContent = errorText(ex);
     } finally { restore(); }
+  });
+  return form;
+}
+
+/**
+ * The last step of creating an account: the username others see (with your email) when you connect to them. It starts
+ * as the one the server picked from your email; Continue keeps it.
+ */
+function usernameStep() {
+  const a = Account.loadAccount();
+  const err = formError();
+  const input = usernameInput(a?.username || '');
+  const f = field('Username', input);
+  const submit = h('button', { type: 'submit', class: 'primary wide' }, 'Continue');
+  const form = h('form', { novalidate: true }, h('h2', {}, 'Choose a username'), ...f.nodes, err, submit);
+  form.addEventListener('submit', async e => {
+    e.preventDefault();
+    err.textContent = '';
+    const now = Account.loadAccount();
+    if (!now) { await signedIn(); return; }
+    const name = normalizeUsername(input.value);
+    const problem = usernameProblem(name);
+    if (problem) { f.error(problem); input.focus(); return; }
+    if (name === now.username) { await signedIn(); return; }
+    const restore = busy(submit, 'Saving…');
+    if (!restore) return;
+    try {
+      await Account.setUsername(now, name);
+      restore();
+      await signedIn();
+    } catch (ex) {
+      restore();
+      const b = ex.body || {};
+      if (b.error === 'unavailable' || b.error === 'bad-username') { f.error(errorText(ex)); input.focus(); } else err.textContent = errorText(ex);
+    }
   });
   return form;
 }
@@ -690,46 +750,68 @@ async function signedIn() {
 
 // ---------------------------------------------------------------------------------------------- the Account page
 
+const fmtDate = d => new Date(d).toLocaleDateString(undefined, { day: 'numeric', month: 'long', year: 'numeric' });
+
 /**
- * Your account: where you're signed in, your devices, and one row per task (password, two-factor, email,
- * delete) that opens just that task's form, each with its result shown right there.
+ * Your account: who you are (picture, username, email), your devices, where you're signed in, and one row per task
+ * (username, password, two-factor, email, delete) that opens just that task's form, each with its result shown right
+ * there. Removing, signing out and deleting ask first, in their own dialog (confirmAction).
  */
 function accountPage() {
   const a = Account.loadAccount();
   if (!a) return;
   return dialog((dlg, done) => {
     const loadErr = formError();
-    const signins = h('ul', { class: 'mini-list', 'aria-label': 'Where you\'re signed in' }, h('li', { class: 'muted small' }, 'Loading…'));
-    const devices = h('ul', { class: 'mini-list', 'aria-label': 'Your devices' });
+    const who = h('div', { class: 'acct-who' });
+    const devices = h('ul', { class: 'mini-list', 'aria-label': 'Your devices' }, h('li', { class: 'muted small' }, 'Loading…'));
+    const signins = h('ul', { class: 'mini-list', 'aria-label': 'Where you\'re signed in' });
     const tasks = h('div', { class: 'task-list' });
     let totpOn = false;
     let openTask = '';
+
+    const drawWho = () => {
+      who.replaceChildren(avatar(accountPerson(a), 48), h('div', { class: 'acct-names' },
+        h('p', { class: 'acct-username' }, a.username || a.email),
+        a.username ? h('p', { class: 'acct-email' }, a.email) : null));
+    };
+    /** Who the account is now, as the server says (a username chosen on another device shows here too). */
+    const takeIdentity = account => {
+      const id = Account.accountIdentity(account);
+      Object.assign(a, id);
+      Account.updateAccount(id);
+      drawWho();
+      renderHome();
+    };
 
     const load = async () => {
       try {
         const [list, me] = await Promise.all([Account.listDevices(a), Account.me(a)]);
         totpOn = me.account.totpEnabled;
-        const views = list.filter(d => d.kind === 'viewer').sort((x, y) => (y.current - x.current) || ((Date.parse(y.lastSeen) || 0) - (Date.parse(x.lastSeen) || 0)));
-        signins.replaceChildren(...views.map(d => h('li', { class: 'li-mini' },
-          h('div', { class: 'grow' },
-            h('div', {}, d.name, d.current ? h('span', { class: 'tag' }, 'this browser') : null),
-            h('div', { class: 'muted small' }, `${d.current ? 'Now' : `Last used ${ago(d.lastSeen)}`}${d.lastAddress ? ` · ${d.lastAddress}` : ''}`)),
-          d.current ? null : confirmButton('Sign out', `Sign out ${d.name}?`, async () => {
-            await Account.removeDevice(a, d.id);
-            toast(`Signed out ${d.name}`);
-            load();
-          }, `Sign out ${d.name}`))));
+        takeIdentity(me.account);
         const comps = list.filter(d => d.kind === 'computer').sort((x, y) => x.name.localeCompare(y.name));
         devices.replaceChildren(...(comps.length ? comps.map(d => h('li', { class: 'li-mini' },
           h('div', { class: 'grow' },
-            h('div', {}, svg(d.platform === 'macos' ? I.apple : d.platform === 'windows' ? I.windows : I.monitor, 16), ' ', d.name),
+            h('div', { class: 'li-name' }, svg(d.platform === 'macos' ? I.apple : d.platform === 'windows' ? I.windows : I.monitor, 16), h('span', {}, d.name)),
             h('div', { class: 'muted small' }, d.online ? 'Online' : `Last seen ${ago(d.lastSeen)}`)),
-          confirmButton('Remove', `Remove ${d.name}?`, async () => {
-            await Account.removeDevice(a, d.id);
-            toast(`Removed ${d.name}. Sign in again in Headroom Server on it to add it back.`);
-            load();
-            refreshAccount();
-          }, `Remove ${d.name}`))) : [h('li', { class: 'muted small' }, 'None yet.')]));
+          h('button', {
+            type: 'button', class: 'small-btn danger', 'aria-label': `Remove ${d.name}`,
+            onclick: () => confirmAction({
+              title: `Remove ${d.name}?`, message: 'It leaves your devices. To add it back, sign in again in Headroom Server on it.', confirm: 'Remove',
+              run: () => Account.removeDevice(a, d.id),
+            }).then(ok => { if (!ok) return; toast(`Removed ${d.name}`); load(); refreshAccount(); }),
+          }, 'Remove'))) : [h('li', { class: 'muted small' }, 'None yet.')]));
+        const views = list.filter(d => d.kind === 'viewer').sort((x, y) => (y.current - x.current) || ((Date.parse(y.lastSeen) || 0) - (Date.parse(x.lastSeen) || 0)));
+        signins.replaceChildren(...views.map(d => h('li', { class: 'li-mini' },
+          h('div', { class: 'grow' },
+            h('div', { class: 'li-name' }, h('span', {}, d.name), d.current ? h('span', { class: 'tag' }, 'this browser') : null),
+            h('div', { class: 'muted small' }, `${d.current ? 'Now' : `Last used ${ago(d.lastSeen)}`}${d.lastAddress ? ` · ${d.lastAddress}` : ''}`)),
+          d.current ? null : h('button', {
+            type: 'button', class: 'small-btn danger', 'aria-label': `Sign out ${d.name}`,
+            onclick: () => confirmAction({
+              title: `Sign out ${d.name}?`, message: 'It has to sign in with your password to use your account again.', confirm: 'Sign out',
+              run: () => Account.removeDevice(a, d.id),
+            }).then(ok => { if (!ok) return; toast(`Signed out ${d.name}`); load(); }),
+          }, 'Sign out'))));
         drawTasks();
       } catch (e) {
         if (e.status === 401) { done(); Account.forget(); renderHome(); return; }
@@ -739,7 +821,7 @@ function accountPage() {
 
     // ---- the task rows
     const panels = {
-      password: panelPassword, totp: panelTotp, email: panelEmail, delete: panelDelete,
+      username: panelUsername, password: panelPassword, totp: panelTotp, email: panelEmail, delete: panelDelete,
     };
     function drawTasks() {
       const row = (id, name, value, { danger, attention } = {}) => {
@@ -758,6 +840,7 @@ function accountPage() {
         return [btn, panel];
       };
       tasks.replaceChildren(
+        ...(a.username ? row('username', 'Username', a.username) : []),
         ...row('password', 'Password', a.passwordWeak ? 'Needs changing' : 'Change', { attention: a.passwordWeak }),
         ...row('totp', 'Two-factor sign-in', totpOn ? 'On' : 'Off'),
         ...row('email', 'Email', a.email),
@@ -766,6 +849,43 @@ function accountPage() {
     // A task's result stays in its panel when the panels redraw (the lists reload after a change).
     const results = {};
     const taskStatus = id => h('p', { class: 'task-status', role: 'status' }, results[id] || '');
+
+    function panelUsername() {
+      const input = usernameInput(a.username || '');
+      const f = field('Username', input);
+      const pw = h('input', { type: 'password', name: 'current-password', autocomplete: 'current-password' });
+      const pwF = field('Password', pw);
+      const err = formError(), status = taskStatus('username');
+      const after = a.usernameChangeAfter && Date.parse(a.usernameChangeAfter) > Date.now() ? a.usernameChangeAfter : null;
+      const submit = h('button', { type: 'submit', class: 'primary' }, 'Change username');
+      const form = h('form', { novalidate: true },
+        after ? h('p', { class: 'small muted' }, `You can change it again on ${fmtDate(after)}.`) : null,
+        ...f.nodes, ...(a.usernameNeedsPassword ? pwF.nodes : []), err, h('div', { class: 'actions' }, submit), status);
+      form.onsubmit = async e => {
+        e.preventDefault();
+        err.textContent = ''; status.textContent = results.username = '';
+        const name = normalizeUsername(input.value);
+        const problem = usernameProblem(name) || (name === a.username ? 'That\'s your username already.' : '');
+        if (problem) { f.error(problem); input.focus(); return; }
+        if (a.usernameNeedsPassword && !pw.value) { pwF.error('Enter your password to change your username.'); pw.focus(); return; }
+        const restore = busy(submit, 'Changing…');
+        if (!restore) return;
+        try {
+          const acct = await Account.setUsername(a, name, pw.value || undefined);
+          pw.value = '';
+          results.username = `Your username is now ${acct.username}.`;
+          takeIdentity(acct);
+          drawTasks();
+          tasks.querySelector('#task-username .task-status')?.focus?.();
+        } catch (ex) {
+          const b = ex.body || {};
+          if (b.error === 'bad-credentials') { pwF.error('Wrong password.'); pw.focus(); }
+          else if (b.error === 'unavailable' || b.error === 'bad-username') { f.error(errorText(ex)); input.focus(); }
+          else err.textContent = errorText(ex);
+        } finally { restore(); }
+      };
+      return [form];
+    }
 
     function panelPassword() {
       const cur = h('input', { type: 'password', name: 'current-password', autocomplete: 'current-password' });
@@ -886,8 +1006,8 @@ function accountPage() {
               a.email = r.email;
               pref('headroom.lastEmail', r.email);
               toast(`Your email is now ${r.email}`);
+              drawWho();
               renderHome();
-              dlg.querySelector('.acct-email').textContent = r.email;
               drawTasks();
             } catch (ex) { codeF.error(errorText(ex)); code.focus(); }
             finally { r2(); }
@@ -909,13 +1029,21 @@ function accountPage() {
       const pw = h('input', { type: 'password', name: 'current-password', autocomplete: 'current-password' });
       const pwF = field('Password', pw);
       const err = formError();
-      const needPassword = () => {
-        if (pw.value) return true;
-        pwF.error('Enter your password to delete the account.');
-        pw.focus();
-        return false;
-      };
-      const go = confirmButton('Delete account', 'Delete for good?', async () => {
+      const go = h('button', { type: 'submit', class: 'danger-fill' }, 'Delete account');
+      // A form, so Enter in the password field asks too.
+      const form = h('form', { novalidate: true },
+        h('p', { class: 'small' }, 'Deletes your account and its list of devices for good. Headroom Server on your computers is signed out; codes keep working on them.'),
+        ...pwF.nodes, err, h('div', { class: 'actions' }, go));
+      form.onsubmit = async e => {
+        e.preventDefault();
+        err.textContent = '';
+        if (!pw.value) { pwF.error('Enter your password to delete the account.'); pw.focus(); return; }
+        const sure = await confirmAction({
+          title: 'Delete your account?', message: 'Your account and its list of devices go for good. This can\'t be undone.', confirm: 'Delete account',
+        });
+        if (!sure) return;
+        const restore = busy(go, 'Deleting…');
+        if (!restore) return;
         try {
           await Account.deleteAccount(a, pw.value);
           Account.forget();
@@ -927,24 +1055,20 @@ function accountPage() {
           $('signin-slot').querySelector('h2')?.setAttribute('tabindex', '-1');
           $('signin-slot').querySelector('h2')?.focus();
         } catch (ex) {
+          restore();
           if (ex.body?.error === 'bad-credentials') { pwF.error('Wrong password.'); pw.focus(); } else err.textContent = errorText(ex);
         }
-      }, 'Delete account', { primaryDanger: true, check: needPassword });
-      // A form, so Enter in the password field presses the button (once to arm it, again to delete).
-      const form = h('form', { novalidate: true },
-        h('p', { class: 'small' }, 'Deletes your account and its list of devices for good. Headroom Server on your computers is signed out; codes keep working on them.'),
-        ...pwF.nodes, err, h('div', { class: 'actions' }, go));
-      form.onsubmit = e => { e.preventDefault(); go.click(); };
+      };
       return [form];
     }
 
+    drawWho();
     dlg.append(h('div', { class: 'body acct' },
       h('h2', {}, 'Account'),
-      h('p', { class: 'small' }, 'Signed in as ', h('b', { class: 'acct-email' }, a.email)),
+      who,
       loadErr,
+      h('h3', { class: 'sub-h' }, 'Your devices'), devices,
       h('h3', { class: 'sub-h' }, 'Where you\'re signed in'), signins,
-      h('h3', { class: 'sub-h' }, 'Your devices'),
-      devices,
       h('h3', { class: 'sub-h' }, 'Settings'), tasks,
       h('div', { class: 'actions' },
         h('button', { type: 'button', onclick: async () => { done(); await Account.signOut(); signedOutNotice = 'Signed out.'; rebuildSignIn(); renderHome(); $('signin-slot').querySelector('input')?.focus(); } }, 'Sign out'))));
@@ -954,37 +1078,20 @@ function accountPage() {
   });
 }
 
-/**
- * A button that asks "are you sure?" in place: the first press arms it (and says so), the second (within 5 s)
- * runs it. `name` is its full accessible name when the visible label is shared by several buttons.
- */
-function confirmButton(label, question, run, name, { primaryDanger = false, check } = {}) {
-  let armed = 0;
-  const b = h('button', { type: 'button', class: primaryDanger ? 'danger-fill' : 'small-btn danger', 'aria-label': name || null }, label);
-  b.onclick = async () => {
-    if (b.getAttribute('aria-disabled') === 'true') return;
-    if (!armed) {
-      if (check && !check()) return; // something's missing: say what, don't ask "are you sure?"
-      b.textContent = question;
-      if (name) b.setAttribute('aria-label', `${question} Press again to confirm.`);
-      announce(`${question} Press again to confirm.`);
-      armed = setTimeout(() => {
-        armed = 0;
-        b.textContent = label;
-        if (name) b.setAttribute('aria-label', name);
-        if (document.activeElement === b) announce('Not confirmed, so nothing changed.');
-      }, 5000);
-      return;
-    }
-    clearTimeout(armed);
-    armed = 0;
-    const restore = busy(b, 'Working…');
-    try { await run(); } catch (e) { toast(errorText(e)); } finally {
-      restore?.();
-      if (b.isConnected) { b.textContent = label; if (name) b.setAttribute('aria-label', name); }
-    }
-  };
-  return b;
+/** A username box: lowercase as you type (the one form a username has), at most 20 characters. */
+function usernameInput(value = '') {
+  const input = h('input', {
+    type: 'text', name: 'username', value, maxlength: String(USERNAME_MAX), autocomplete: 'off',
+    autocapitalize: 'none', autocorrect: 'off', spellcheck: 'false',
+  });
+  input.addEventListener('input', () => {
+    const lower = input.value.toLowerCase();
+    if (lower === input.value) return;
+    const at = input.selectionStart;
+    input.value = lower;
+    input.setSelectionRange(at, at);
+  });
+  return input;
 }
 
 // Sign-up and password resets from Headroom Viewer open here: https://<server>/#signup or #forgot.

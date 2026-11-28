@@ -68,6 +68,9 @@ public struct AccountLink: Codable {
     public var deviceId: String
     public var token: String
     public var devices: [AccountService.Device]
+    /// The owner's username and picture seed, as the account server says at each check-in (nil from older servers).
+    public var username: String? = nil
+    public var avatar: String? = nil
 }
 
 /// Who a session belongs to: one of your account's sign-ins ("account:<id>") or a guest ("guest:<id>").

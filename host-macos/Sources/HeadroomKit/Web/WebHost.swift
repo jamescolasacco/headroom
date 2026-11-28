@@ -26,8 +26,8 @@ public final class WebHost: HttpApp {
         path == "/ws" && !ServerSwitch.shared.stopped && (isTLS || relayed || NetInterfaces.isLoopback(remoteIP))
     }
 
-    public func webSocketHandler(remoteIP: String?, isTLS: Bool, relayed: Bool, guest: Bool, country: String?) -> ChannelHandler {
-        WebSocketTransport(remoteIP: remoteIP, isTLS: isTLS, relayed: relayed, guest: guest, country: country) { ClientSession(transport: $0) }
+    public func webSocketHandler(remoteIP: String?, isTLS: Bool, relayed: Bool, guest: Bool, country: String?, person: Person?) -> ChannelHandler {
+        WebSocketTransport(remoteIP: remoteIP, isTLS: isTLS, relayed: relayed, guest: guest, country: country, person: person) { ClientSession(transport: $0) }
     }
 
     /// What the network may reach: sessions and their file transfers (the relay forwards nothing else either;
@@ -235,6 +235,7 @@ public final class WebHost: HttpApp {
             "sessions": SessionManager.active.filter { $0.device != nil }.map { s -> JSONObject in
                 [
                     "id": s.id, "device": s.device?.name as Any?, "deviceId": s.device?.id as Any?,
+                    "person": s.person?.json as Any?, "label": (s.person?.label ?? s.device?.name) as Any?,
                     "guest": s.rights.guest, "remoteAddress": s.remoteAddress, "country": s.country as Any?,
                     "connectedAt": s.connectedAt, "rights": s.rights.json,
                 ]

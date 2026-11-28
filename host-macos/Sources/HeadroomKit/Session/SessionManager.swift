@@ -36,6 +36,7 @@ public enum SessionManager {
         for old in stale { old.releaseHeldInput() }
         Displays.testDisplayWake()
         handlers.forEach { $0() }
+        peopleChanged()
     }
 
     static func unregister(_ s: ClientSession) {
@@ -50,6 +51,7 @@ public enum SessionManager {
         let handlers = changedHandlers
         lock.unlock()
         handlers.forEach { $0() }
+        peopleChanged()
         if last && ConfigStore.current.lockOnDisconnect {
             Log.info("session", "last viewer left; locking the screen")
             InputInjector.shared.lockScreen()
@@ -62,6 +64,13 @@ public enum SessionManager {
         IOPMAssertionDeclareUserActivity("Headroom viewer waiting for the display" as CFString, kIOPMUserActiveLocal, &activityAssertion)
         lock.unlock()
         Displays.testDisplayWake()
+    }
+
+    /// Tells every session who is connected now (the "people" message: each viewer shows who joined and who left).
+    static func peopleChanged() {
+        let all = active.filter { $0.person != nil }
+        let people = all.map { s -> JSONObject in (s.person?.json ?? [:]).merging(["id": s.id]) { _, new in new } }
+        for s in all { s.sendPeople(people) }
     }
 
     public static func disconnectDevice(_ deviceId: String) {

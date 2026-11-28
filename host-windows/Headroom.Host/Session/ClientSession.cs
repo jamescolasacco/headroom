@@ -1,7 +1,6 @@
 using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using System.Diagnostics;
-using System.Globalization;
 using System.Net;
 using System.Net.WebSockets;
 using System.Text;
@@ -59,6 +58,14 @@ public sealed class ClientSession : IVideoSink
     private int _videoQueued;
 
     private PairedDevice? _device;
+    /// <summary>Who the viewer is, when the relay vouches for them (signed in to Headroom, with a guest code).</summary>
+    private readonly Person? _relayPerson;
+    /// <summary>An accepted guest, as they came in (SupportService keeps it, so a reconnect with the resume key is still them).</summary>
+    private Person? _guestPerson;
+    /// <summary>welcome sent: from here on the session hears who else is connected.</summary>
+    private volatile bool _handshakeDone;
+    /// <summary>Closing: gone for everyone else at once, though its loops take a moment to stop before Cleanup.</summary>
+    private volatile bool _leaving;
     private VideoPipeline? _pipeline;
     private CaptureSource? _cursorSource;
     private readonly HashSet<uint> _sentShapes = new();
@@ -201,6 +208,21 @@ public sealed class ClientSession : IVideoSink
 
     public string Id { get; } = AuthService.Base64Url(System.Security.Cryptography.RandomNumberGenerator.GetBytes(6));
     public PairedDevice? Device => _device;
+    /// <summary>
+    /// Who this is, as this PC and everyone in its sessions see them ("robin (robin@example.com)", "Alex (Guest)"): a guest
+    /// as they came in; this PC's own account as it is now (a new username shows at once).
+    /// </summary>
+    public Person? Person
+    {
+        get
+        {
+            if (_device is not { } dev) return null;
+            if (dev.Id.StartsWith("guest:", StringComparison.Ordinal)) return _guestPerson ?? Person.Typed(dev.Name);
+            return AccountService.Shared.Owner(dev.Name) ?? new Person(dev.Name, Verified: true, Guest: false);
+        }
+    }
+    /// <summary>On its way out (SessionManager leaves it out of who is connected).</summary>
+    internal bool Leaving => _leaving;
     public string RemoteAddress => (_remoteIp?.ToString() ?? "?") + (_relayed ? " (via relay)" : "");
     /// <summary>Came through the relay.</summary>
     private readonly bool _relayed;
@@ -215,13 +237,15 @@ public sealed class ClientSession : IVideoSink
     private long NowUs => _clock.ElapsedTicks * 1_000_000 / Stopwatch.Frequency;
 
     public ClientSession(WebSocket ws, IPAddress? remoteIp, bool relayed = false, bool guest = false, string? country = null,
-        System.Net.Sockets.Socket? socket = null, System.Net.Sockets.Socket? tunnelSocket = null, PingStream? pings = null)
+        System.Net.Sockets.Socket? socket = null, System.Net.Sockets.Socket? tunnelSocket = null, PingStream? pings = null,
+        Person? relayPerson = null)
     {
         _ws = ws;
         _remoteIp = remoteIp;
         _relayed = relayed;
         _guest = guest;
         Country = country;
+        _relayPerson = relayPerson;
         _socket = socket;
         _tunnelSocket = tunnelSocket;
         _onAudio = OnAudioPacket;
@@ -262,6 +286,8 @@ public sealed class ClientSession : IVideoSink
             // receive loop threw), where the send and tick loops used to run on through Cleanup (pinging, stepping,
             // re-attaching the cursor to a capture being released).
             _cts.Cancel();
+            // The others hear that this one left now, as on the Mac (Cleanup unregisters it once its loops have stopped).
+            if (_handshakeDone && !_leaving) { _leaving = true; SessionManager.PeopleChanged(); }
             var loops = new[] { sendTask, tickTask, pingTask }.Where(t => t != null).Select(t => Swallow(t!)).ToArray();
             if (loops.Length > 0) await Task.WhenAny(Task.WhenAll(loops), Task.Delay(5000));
             Cleanup();
@@ -331,6 +357,7 @@ public sealed class ClientSession : IVideoSink
             await CloseAsync(WebSocketCloseStatus.NormalClosure, "stopped");
             return false;
         }
+        if (_device.Id.StartsWith("guest:", StringComparison.Ordinal)) _guestPerson = SupportService.Shared.GuestPerson(_device.Id);
         var cfg = ConfigStore.Current;
         var rights = AuthService.Allowed(_device.Id) ?? new SessionRights(false, false, false, _device.Id.StartsWith("guest:", StringComparison.Ordinal));
         _rights = rights;
@@ -361,6 +388,7 @@ public sealed class ClientSession : IVideoSink
             relayPath,
         });
         _welcomeSentUs = NowUs;
+        _handshakeDone = true;
         return true;
     }
 
@@ -377,11 +405,13 @@ public sealed class ClientSession : IVideoSink
             await CloseAsync(WebSocketCloseStatus.PolicyViolation, "bad code");
             return null;
         }
-        var name = GuestName(Str(support, "name"));
+        // Signed in: who the relay says they are. Otherwise the name they typed, shown as "(Guest)", unverified.
+        var who = _relayPerson ?? Person.Typed(Str(support, "name"));
+        var name = who.Name;
         var ip = _remoteIp?.ToString();
         var waiting = new { t = "pending", message = $"Waiting for the person at {HostInfo.Name} to accept…" };
         await SendJsonDirect(waiting);
-        var decided = SupportService.Shared.RequestApprovalAsync(name, ip, Country, ct);
+        var decided = SupportService.Shared.RequestApprovalAsync(name, ip, Country, ct, who);
         // Keep reading while they decide, to notice a guest who leaves (anything they send meanwhile is ignored).
         var receive = ReceiveMessageAsync(ct);
         try
@@ -413,26 +443,10 @@ public sealed class ClientSession : IVideoSink
             return null;
         }
         AuthService.RecordSuccess(_remoteIp);
-        var started = SupportService.Shared.StartSession(name, decision, ip);
-        Log.Info("guest", $"{Id}: guest session for '{name}' from {ip ?? "?"}");
+        var started = SupportService.Shared.StartSession(name, decision, ip, who);
+        Log.Info("guest", $"{Id}: guest session for '{who.Label}' from {ip ?? "?"}");
         _carriedReceive = receive;
         return started;
-    }
-
-    /// <summary>The name a guest typed: shown as unverified. Only printable characters, kept short.</summary>
-    private static string GuestName(string? given)
-    {
-        var sb = new StringBuilder();
-        foreach (var r in (given ?? "").EnumerateRunes())
-        {
-            if (Rune.GetUnicodeCategory(r) is UnicodeCategory.Control or UnicodeCategory.Format or UnicodeCategory.OtherNotAssigned
-                or UnicodeCategory.Surrogate or UnicodeCategory.PrivateUse) continue;
-            sb.Append(r.ToString());
-        }
-        var t = sb.ToString().Trim();
-        if (t.Length == 0) return "Someone";
-        var info = new StringInfo(t);
-        return info.LengthInTextElements > 40 ? info.SubstringByTextElements(0, 40).TrimEnd() : t;
     }
 
     /// <summary>What this session may do changed (from the settings window, or this PC's settings): apply it now.</summary>
@@ -1925,6 +1939,16 @@ public sealed class ClientSession : IVideoSink
             await CloseAsync(WebSocketCloseStatus.NormalClosure, reason);
             _cts.Cancel();
         });
+    }
+
+    /// <summary>
+    /// Who is connected to this PC now (SessionManager, whenever someone joins or leaves): each viewer says who joined and
+    /// left. "you" is this session, so it doesn't announce itself.
+    /// </summary>
+    internal void SendPeople(IReadOnlyList<System.Text.Json.Nodes.JsonObject> people)
+    {
+        if (!_handshakeDone || _closed || _leaving) return;
+        Enqueue(new { t = "people", you = Id, people });
     }
 
     private async Task CloseAsync(WebSocketCloseStatus status, string reason)

@@ -83,8 +83,8 @@ public sealed class StopBar : Form
             return;
         }
         var first = viewers[0];
-        var name = first.Device.Length > 40 ? first.Device[..40] + "…" : first.Device;
-        var who = first.Guest ? $"“{name}” (guest)" : name;
+        // "robin (robin@example.com)", "Alex (Guest)": the bar stays a bar even with a very long email.
+        var who = first.Label.Length > 80 ? first.Label[..80] + "…" : first.Label;
         var text = viewers.Count == 1
             ? $"{who} is connected to {host}"
             : $"{who} and {viewers.Count - 1} other{(viewers.Count > 2 ? "s" : "")} are connected";

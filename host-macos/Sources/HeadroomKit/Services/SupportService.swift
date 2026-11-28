@@ -34,6 +34,7 @@ public final class SupportService {
     private struct Pending {
         let id: String
         let name: String
+        let person: Person
         let ip: String?
         let country: String?
         let created: Date
@@ -42,6 +43,7 @@ public final class SupportService {
 
     private struct Session {
         var device: PairedDevice
+        let person: Person
         let tokenHash: String
         let created: Date
         var lastSeen: Date
@@ -122,19 +124,21 @@ public final class SupportService {
     // ------------------------------------------------------------------ approval
 
     /// Asks the person at this computer (the menu-bar app and the settings window show the request). `done` gets
-    /// nil if declined, or after two minutes without an answer.
-    func requestApproval(name: String, ip: String?, country: String?, done: @escaping (Decision?) -> Void) {
-        let p = Pending(id: Bytes.base64Url(Bytes.random(6)), name: name, ip: ip, country: country, created: Date(), done: done)
+    /// nil if declined, or after two minutes without an answer. `person`: who is asking, signed in (the relay vouched
+    /// for them) or the name they typed.
+    func requestApproval(name: String, ip: String?, country: String?, person: Person? = nil, done: @escaping (Decision?) -> Void) {
+        let who = person ?? Person.typed(name)
+        let p = Pending(id: Bytes.base64Url(Bytes.random(6)), name: who.name, person: who, ip: ip, country: country, created: Date(), done: done)
         lock.lock()
         // Stopped (Stop server), nobody can connect: not even someone whose code was checked a moment before.
         let refused = pending.count >= Self.maxPending || ServerSwitch.shared.stopped
         if !refused { pending.append(p) }
         lock.unlock()
         if refused { done(nil); return }
-        Log.info("guest", "'\(name)' (\(ip ?? "?")\(country.map { ", \($0)" } ?? "")) asks to connect; waiting for an answer here")
+        Log.info("guest", "'\(who.label)' (\(ip ?? "?")\(country.map { ", \($0)" } ?? "")) asks to connect; waiting for an answer here")
         DispatchQueue.global().asyncAfter(deadline: .now() + Self.approvalTimeout) { [weak self] in
             if self?.take(p.id) != nil {
-                Log.info("guest", "no answer for '\(name)' within \(Int(Self.approvalTimeout)) s: declined")
+                Log.info("guest", "no answer for '\(who.label)' within \(Int(Self.approvalTimeout)) s: declined")
                 done(nil)
             }
         }
@@ -145,7 +149,7 @@ public final class SupportService {
     public func decide(id: String, accept wanted: Bool, viewOnly: Bool, files: Bool, clipboard: Bool) -> Bool {
         guard let p = take(id) else { return false }
         let accept = wanted && !ServerSwitch.shared.stopped // nobody gets in while stopped
-        Log.info("guest", "'\(p.name)' \(accept ? "accepted\(viewOnly ? " (view only)" : "")\(files ? ", files" : "")\(clipboard ? ", clipboard" : "")" : "declined")")
+        Log.info("guest", "'\(p.person.label)' \(accept ? "accepted\(viewOnly ? " (view only)" : "")\(files ? ", files" : "")\(clipboard ? ", clipboard" : "")" : "declined")")
         // Declining ends the code too, so whoever had it can't ask again with it (make a new one for the right person).
         if !accept { cancelCode() }
         p.done(accept ? Decision(viewOnly: viewOnly, files: files, clipboard: clipboard) : nil)
@@ -181,10 +185,11 @@ public final class SupportService {
 
     /// After acceptance: the identity the session runs under and its resume key. Uses up the code; anyone else
     /// still waiting with it is declined.
-    func startSession(name: String, decision: Decision, ip: String?) -> (device: PairedDevice, token: String) {
+    func startSession(name: String, decision: Decision, ip: String?, person: Person? = nil) -> (device: PairedDevice, token: String) {
         let token = Bytes.base64Url(Bytes.random(32))
         let hash = AuthService.hashToken(token)
-        var dev = PairedDevice(id: "guest:" + Bytes.base64Url(Bytes.random(6)), name: name, tokenHash: hash, created: Date(), lastAddress: ip)
+        let who = person ?? Person.typed(name)
+        var dev = PairedDevice(id: "guest:" + Bytes.base64Url(Bytes.random(6)), name: who.name, tokenHash: hash, created: Date(), lastAddress: ip)
         dev.viewOnly = decision.viewOnly
         let rights = SessionRights(input: !decision.viewOnly, files: decision.files, clipboard: decision.clipboard, guest: true)
         lock.lock()
@@ -193,7 +198,7 @@ public final class SupportService {
         let others = pending
         pending.removeAll()
         prune()
-        sessions[dev.id] = Session(device: dev, tokenHash: hash, created: Date(), lastSeen: Date(), rights: rights)
+        sessions[dev.id] = Session(device: dev, person: who, tokenHash: hash, created: Date(), lastSeen: Date(), rights: rights)
         lock.unlock()
         if hadCode { RelayService.shared.releaseSlot() }
         for p in others { p.done(nil) }
@@ -211,6 +216,12 @@ public final class SupportService {
     func rights(_ deviceId: String) -> SessionRights? {
         lock.lock(); defer { lock.unlock() }
         return sessions[deviceId]?.rights
+    }
+
+    /// Who an accepted guest is (also when they come back with their resume key).
+    func person(_ deviceId: String) -> Person? {
+        lock.lock(); defer { lock.unlock() }
+        return sessions[deviceId]?.person
     }
 
     /// The person here changed what a guest may do: applies at once, to the running session too.
@@ -263,7 +274,8 @@ public final class SupportService {
         return [
             "code": code.map { ["code": $0.value, "expiresAt": $0.expires, "link": Self.link($0.value)] as JSONObject } as Any?,
             "requests": pending.map {
-                ["id": $0.id, "name": $0.name, "address": $0.ip as Any?, "country": $0.country as Any?, "created": $0.created] as JSONObject
+                ["id": $0.id, "name": $0.name, "person": $0.person.json, "label": $0.person.label,
+                 "address": $0.ip as Any?, "country": $0.country as Any?, "created": $0.created] as JSONObject
             },
         ]
     }

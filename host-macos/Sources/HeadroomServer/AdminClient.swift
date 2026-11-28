@@ -5,6 +5,10 @@ struct ViewerInfo: Equatable {
     let device: String
     let address: String
     let guest: Bool
+    /// How they're shown: "robin (robin@example.com)", or "Alex (Guest)".
+    let label: String
+    /// This computer's own account: which of its browsers ("Safari on iPhone").
+    let browser: String?
 }
 
 /// Someone with a guest code, waiting for Accept / Decline.
@@ -13,6 +17,9 @@ struct SupportRequest: Equatable {
     let name: String
     let address: String
     let country: String?
+    /// "bob (bob@example.com)" when they're signed in to Headroom (verified), else "Alex (Guest)".
+    let label: String
+    let verified: Bool
 }
 
 struct ServerStatus {
@@ -61,10 +68,13 @@ final class AdminClient {
             guard let j, let host = j["host"] as? [String: Any] else { return done(nil) }
             let perms = j["permissions"] as? [String: Any] ?? [:]
             let settings = j["settings"] as? [String: Any] ?? [:]
-            let viewers = (j["sessions"] as? [[String: Any]] ?? []).map {
-                ViewerInfo(id: $0["id"] as? String ?? "", device: $0["device"] as? String ?? "Someone",
-                           address: ($0["remoteAddress"] as? String ?? "").replacingOccurrences(of: " (via relay)", with: ""),
-                           guest: $0["guest"] as? Bool ?? false)
+            let viewers = (j["sessions"] as? [[String: Any]] ?? []).map { s -> ViewerInfo in
+                let device = s["device"] as? String ?? "Someone"
+                let person = s["person"] as? [String: Any]
+                return ViewerInfo(id: s["id"] as? String ?? "", device: device,
+                                  address: (s["remoteAddress"] as? String ?? "").replacingOccurrences(of: " (via relay)", with: ""),
+                                  guest: s["guest"] as? Bool ?? false, label: s["label"] as? String ?? device,
+                                  browser: person?["browser"] as? String)
             }
             done(ServerStatus(
                 hostName: host["name"] as? String ?? Host.current().localizedName ?? "Mac",
@@ -75,8 +85,11 @@ final class AdminClient {
                 notifyOnConnect: settings["notifyOnConnect"] as? Bool ?? true,
                 pid: Int32(j["pid"] as? Int ?? 0),
                 supportRequests: ((j["support"] as? [String: Any])?["requests"] as? [[String: Any]] ?? []).map {
-                    SupportRequest(id: $0["id"] as? String ?? "", name: $0["name"] as? String ?? "Someone",
-                                   address: $0["address"] as? String ?? "", country: $0["country"] as? String)
+                    let name = $0["name"] as? String ?? "Someone"
+                    return SupportRequest(id: $0["id"] as? String ?? "", name: name,
+                                          address: $0["address"] as? String ?? "", country: $0["country"] as? String,
+                                          label: $0["label"] as? String ?? "\(name) (Guest)",
+                                          verified: ($0["person"] as? [String: Any])?["verified"] as? Bool ?? false)
                 },
                 signedIn: j["account"] is [String: Any],
                 online: (j["relay"] as? [String: Any])?["state"] as? String == "online",

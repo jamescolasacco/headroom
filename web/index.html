@@ -100,6 +100,8 @@
 
   <!-- ======================================================== dialogs, messages -->
   <dialog id="dlg" class="dlg"></dialog>
+  <!-- "Remove …?" and the like (ui/dom.js confirmAction): over whatever dialog is open -->
+  <dialog id="dlg-confirm" class="dlg confirm"></dialog>
   <!-- A short message on any screen (top layer, so above dialogs too); screen readers hear it from #announcer. -->
   <div id="toast" class="toast" popover="manual" aria-hidden="true" hidden></div>
   <div id="announcer" class="sr-only" role="status" aria-live="polite"></div>

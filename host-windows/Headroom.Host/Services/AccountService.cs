@@ -5,6 +5,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using Headroom.Host.Config;
 using Headroom.Host.Security;
+using Headroom.Host.Session;
 using Headroom.Host.Util;
 using Headroom.Host.Web;
 
@@ -145,8 +146,23 @@ public sealed class AccountService
             }
             if (body["interval"] is JsonValue iv && iv.TryGetValue<int>(out var secs) && secs >= 5)
                 _interval = TimeSpan.FromSeconds(Math.Min(secs, 300));
-            if (body["account"] is JsonObject acct && Str(acct["email"]) is { Length: > 0 } email && email != link.Email)
-                ConfigStore.Update(c => { if (c.Account != null) c.Account.Email = email; }); // changed on the website
+            // Who owns this PC (changed on the website): its sessions show them as "username (email)".
+            if (body["account"] is JsonObject owner)
+            {
+                var email = Str(owner["email"]) is { Length: > 0 } given ? given : link.Email;
+                var person = Person.SignedIn(owner, guest: false);
+                if (email != link.Email || person?.Name != link.Username || person?.Avatar != link.Avatar)
+                {
+                    ConfigStore.Update(c =>
+                    {
+                        if (c.Account == null) return;
+                        c.Account.Email = email;
+                        c.Account.Username = person?.Name;
+                        c.Account.Avatar = person?.Avatar;
+                    });
+                    SessionManager.PeopleChanged();
+                }
+            }
             List<AccountDevice> old;
             bool hadError;
             lock (_gate)
@@ -269,6 +285,18 @@ public sealed class AccountService
     /// <summary>How account devices are named among this computer's devices and sessions.</summary>
     public static string LocalId(string id) => "account:" + id;
 
+    /// <summary>
+    /// The account's owner, connected from one of its browsers: "robin (robin@example.com)" (their email alone with an
+    /// account server older than usernames).
+    /// </summary>
+    public Person? Owner(string? browser)
+    {
+        var link = ConfigStore.Current.Account;
+        if (link == null) return null;
+        if (link.Username is not { } name) return new Person(link.Email, Verified: true, Guest: false, Browser: browser);
+        return new Person(name, Verified: true, Guest: false, Email: link.Email, Avatar: link.Avatar, Browser: browser);
+    }
+
     // ---------------------------------------------------------------- status
 
     public object? Status
@@ -281,6 +309,8 @@ public sealed class AccountService
                 return new
                 {
                     email = link.Email,
+                    username = link.Username,
+                    avatar = link.Avatar,
                     lastSync = _lastSync,
                     error = _lastError,
                     signIns = _devices.Select(d => new { id = LocalId(d.Id), name = d.Name }).ToList(),
