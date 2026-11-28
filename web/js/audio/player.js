@@ -55,6 +55,7 @@ export class AudioPlayer extends EventTarget {
     this.routed = false; // packets go to the worker
     this.source = null;  // the connection (setSource): its socket's worker can take the packets to the worklet itself
     this.socketRouted = false; // they do
+    this.socketRouteFailed = false; // that channel never answered: not tried again (this player's whole life)
   }
 
   /** The session's connection: where its socket runs in a worker, the packets go from there to the worklet. */
@@ -107,7 +108,7 @@ export class AudioPlayer extends EventTarget {
     node.connect(this.gain).connect(ctx.destination);
     // Priority: a fresh Opus decoder's lookahead is dropped, so a switch from lossless joins seamlessly (off: as before).
     this.feed = new AudioFeed((msg, transfer) => this.node?.port.postMessage(msg, transfer), { opus, trim: this.priority ? OPUS_LOOKAHEAD : 0 });
-    if (this.source?.offMain) this._routeSocket(ctx, node, opus);
+    if (this.source?.offMain && !this.socketRouteFailed) this._routeSocket(ctx, node, opus);
     if (this.priority) this._startWorker();
   }
 
@@ -131,10 +132,15 @@ export class AudioPlayer extends EventTarget {
     this._socketTimer = setTimeout(() => {
       if (!this._socketHello) this._socketTimer = setTimeout(() => { if (!this._socketHello) this._unrouteSocket(node, true); }, 1000);
     }, 3000);
-    // This thread sees no packets, so it can't resume a context the browser suspended when the next one comes.
-    ctx.addEventListener?.('statechange', () => {
-      if (ctx === this.ctx && this.enabled && ctx.state === 'suspended') ctx.resume().catch(() => { });
-    });
+    // This thread sees no packets, so it can't resume a context the browser suspended when the next one comes: it
+    // tries now, and again every second until the context runs (or a tap starts it: session.js onUserGesture).
+    const wake = () => {
+      clearTimeout(this._wakeTimer);
+      if (ctx !== this.ctx || !this.enabled || !this.socketRouted || ctx.state !== 'suspended') return;
+      ctx.resume().catch(() => { });
+      this._wakeTimer = setTimeout(wake, 1000);
+    };
+    ctx.addEventListener?.('statechange', wake);
   }
 
   /** Packets come to this thread again (decoded here, as without a socket worker). */
@@ -142,7 +148,13 @@ export class AudioPlayer extends EventTarget {
     if (!this.socketRouted || this.node !== node) return;
     this.socketRouted = false;
     clearTimeout(this._socketTimer);
-    if (tell) this.source?.routeAudio(null);
+    clearTimeout(this._wakeTimer);
+    if (tell) {
+      // No hello through the channel: it doesn't work here, so the next unmute doesn't wait on it again.
+      console.warn('[audio] the socket worker\'s channel to the worklet never answered: sound is decoded here');
+      this.socketRouteFailed = true;
+      this.source?.routeAudio(null);
+    }
     this._noDecodeWorker = true; // (the worklet already takes channels at once: the two could reorder)
   }
 
@@ -269,6 +281,7 @@ export class AudioPlayer extends EventTarget {
     this.socketRouted = false;
     this._noDecodeWorker = false;
     clearTimeout(this._socketTimer);
+    clearTimeout(this._wakeTimer);
     this.node?.disconnect();
     this.ctx?.close().catch(() => { });
     this.ctx = null;

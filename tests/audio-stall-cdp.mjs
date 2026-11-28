@@ -142,6 +142,8 @@ try {
     await sleep(2500);
   }
   const after = pick(await audioState());
+  // The picture: straight from the socket's worker to the video worker (routed), and still coming after the stalls.
+  const video = await evaluate('(() => { const p = __headroomSession.presenter; return { routed: !!p.routed, mode: p.mode, fps: p.fps }; })()');
   console.log(`main thread stalled ${measured.join(', ')} ms`);
   console.log('after the stalls: ', JSON.stringify({ ...after, hashes: undefined }));
 
@@ -165,7 +167,7 @@ try {
     socket: offMain ? 'worker' : 'main', decoding: after.decoding, quality, stalls: measured, dropoutsDuringStalls: dropouts,
     concealedMsDuringStalls: concealed, insideSound: { droppedMs: after.droppedMs, insertedMs: after.insertedMs, skippedMs: after.skippedMs },
     playedBitExactly: playedExactly, everyReceivedFramePlayed: allPlayed, framesReceived: h.rxFrames,
-    closingFadeFrames: h.playedFrames - h.consumedFrames, closingUnderruns: end.underruns - after.underruns,
+    closingFadeFrames: h.playedFrames - h.consumedFrames, closingUnderruns: end.underruns - after.underruns, video,
   };
   console.log(JSON.stringify(report));
   if (expect === 'pass') {
@@ -175,6 +177,8 @@ try {
     assert.ok(allPlayed, 'every received frame left the buffer');
     assert.ok(report.closingFadeFrames <= 192 && report.closingUnderruns <= 1, 'only the closing fade after the stream stopped');
     assert.equal(after.decoding, 'socket-worker', 'the sound went from the socket\'s worker to the worklet');
+    assert.equal(video.routed, true, 'the picture went from the socket\'s worker to the video worker');
+    assert.ok(video.fps > 0, 'the picture kept coming');
     console.log('  ok   audio plays bit-exactly through main-thread stalls of', measured.join(', '), 'ms');
   } else {
     assert.ok(dropouts > 0 || concealed > 0, 'stalls on the main thread cost a dropout when the socket is there');

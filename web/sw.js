@@ -1,7 +1,7 @@
 // Offline-capable app shell. Network-first so an update is picked up immediately; the cache lets the home-screen
 // app open when the network is flaky.
 const PREFIX = 'headroom-shell-';
-const CACHE = PREFIX + 'v16';
+const CACHE = PREFIX + 'v17';
 const SHELL = [
   '/', '/index.html', '/manifest.webmanifest', '/css/app.css',
   '/js/app.js', '/js/account.js', '/js/config.js', '/js/qr.js', '/js/api.js', '/js/store.js', '/js/platform.js', '/js/protocol.js', '/js/connection.js',

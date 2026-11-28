@@ -184,13 +184,14 @@ test('only the newest socket\'s messages count, a closing one\'s stop, and dispo
 class FakeWorker {
   static all = [];
   static failing = false;
+  static socketClass = null; // the WebSocket inside the worker (default FakeSocket)
   constructor(url, opts) {
     this.url = String(url);
     this.opts = opts;
     this.terminated = false;
     FakeWorker.all.push(this);
     if (FakeWorker.failing) { setImmediate(() => this.onerror?.({ message: 'no module workers', preventDefault() { } })); return; }
-    this.core = new SocketCore({ WebSocket: FakeSocket, post: (m, transfer) => this._toPage(m, transfer), tickMs: 250 });
+    this.core = new SocketCore({ WebSocket: FakeWorker.socketClass || FakeSocket, post: (m, transfer) => this._toPage(m, transfer), tickMs: 250 });
     this.core.onexit = () => { this.exited = true; };
     this._toPage({ type: 'ready' });
   }
@@ -211,6 +212,7 @@ function withWorker(t) {
   FakeSocket.all = [];
   FakeWorker.all = [];
   FakeWorker.failing = false;
+  FakeWorker.socketClass = null;
   globalThis.Worker = FakeWorker;
   globalThis.__headroomSocketWorker = true;
   t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
@@ -323,12 +325,90 @@ test('routed sound and pictures go from the worker to their ports; a worker that
   d.close();
 });
 
+test('a ticket taken by an attempt that never went out is given back; a worker that can\'t make sockets hands them over', async t => {
+  withWorker(t);
+  const nodeSocket = globalThis.WebSocket;
+  globalThis.WebSocket = FakeSocket;
+  const warned = t.mock.method(console, 'warn', () => { });
+  t.after(() => { globalThis.WebSocket = nodeSocket; FakeWorker.socketClass = null; });
+
+  // The worker can't start: its attempt never reached the network, so the page's own socket takes the ticket.
+  FakeWorker.failing = true;
+  const host = { url: 'https://relay.test/c/code', support: 'code', ticket: 'T1' };
+  const c = new Connection(host);
+  c.connect();
+  await settle();
+  assert.equal(host.ticket, 'T1', 'given back');
+  t.mock.timers.tick(5000);
+  assert.equal(FakeSocket.all.length, 1);
+  assert.equal(new URL(FakeSocket.all[0].url).searchParams.get('ticket'), 'T1');
+  assert.equal(host.ticket, null, 'used up by the attempt that went out');
+  FakeSocket.all[0].open();
+  await settle();
+  assert.equal(host.ticket, null, 'and kept used up once that socket opened');
+  c.close();
+  await settle();
+
+  // The worker starts but can't make sockets (the page may be allowed what it isn't): sound comes back here, and the
+  // page's socket gets the ticket.
+  FakeWorker.failing = false;
+  FakeWorker.socketClass = class { constructor() { throw new Error('not allowed here'); } };
+  FakeSocket.all = [];
+  const host2 = { url: 'https://relay.test/c/code', support: 'code', ticket: 'T2' };
+  const d = new Connection(host2);
+  let lost = 0;
+  const spare = new MessageChannel();
+  t.after(() => spare.port1.close());
+  assert.equal(d.routeAudio(spare.port2, { onLost: () => lost++ }), true);
+  d.connect();
+  await settle(30);
+  assert.equal(lost, 1);
+  assert.equal(d.offMain, false);
+  assert.equal(host2.ticket, 'T2');
+  t.mock.timers.tick(5000);
+  assert.equal(FakeSocket.all.length, 1, 'a socket on this thread');
+  assert.equal(new URL(FakeSocket.all[0].url).searchParams.get('ticket'), 'T2');
+  assert.ok(warned.mock.calls.some(call => /can't start|couldn't start/.test(call.arguments[0])), 'the first fallback is logged');
+  assert.ok(warned.mock.calls.some(call => /couldn't make a socket \(not allowed here\)/.test(call.arguments[0])), 'and the second');
+
+  // Closed for good: asking again starts no worker.
+  d.close();
+  await settle();
+  const workers = FakeWorker.all.length;
+  assert.equal(d.offMain, false);
+  const late = new MessageChannel();
+  t.after(() => late.port1.close());
+  assert.equal(d.routeAudio(late.port2), false);
+  assert.equal(FakeWorker.all.length, workers);
+});
+
+test('while sends are queued, the page hears about the socket\'s send buffer within 40 ms', t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  FakeSocket.all = [];
+  const page = [];
+  const c = new SocketCore({ WebSocket: FakeSocket, post: m => page.push(m), tickMs: 250 });
+  c.handle({ type: 'open', id: 1, url: 'wss://relay.test/r/abc/ws' });
+  const ws = FakeSocket.all[0];
+  ws.open();
+  ws.bufferedAmount = 300 * 1024;
+  t.mock.timers.tick(250);
+  assert.deepEqual([page.at(-1).type, page.at(-1).buffered], ['tick', 300 * 1024]);
+  ws.bufferedAmount = 0; // it went out
+  t.mock.timers.tick(40);
+  assert.deepEqual([page.at(-1).type, page.at(-1).buffered], ['tick', 0]);
+  const n = page.length;
+  t.mock.timers.tick(200);
+  assert.equal(page.length, n, 'nothing queued: no sooner looks, and nothing new to say');
+  c._stopTicks();
+});
+
 test('the presenter hands its video worker the socket worker\'s port and leaves configs and frames to it', async t => {
   const posted = [];
+  let takesPort = true;
   globalThis.Worker = class {
     postMessage(m) {
       posted.push(m);
-      queueMicrotask(() => { if (m.type === 'probe') this.onmessage({ data: { type: 'caps', decoder: true, vtg: false } }); });
+      queueMicrotask(() => { if (m.type === 'probe') this.onmessage({ data: { type: 'caps', decoder: true, vtg: false, ...(takesPort ? { port: true } : {}) } }); });
     }
     terminate() { }
   };
@@ -351,4 +431,16 @@ test('the presenter hands its video worker the socket worker\'s port and leaves 
   routed.o.onLost();
   p.configure({ epoch: 2, codec: 'avc1', description: btoa('\x01'), width: 320, height: 200 });
   assert.equal(posted.at(-1).type, 'config', 'the worker is gone: the page sends them again');
+
+  // An older video worker (say a cached copy) doesn't say it takes a port: everything keeps coming from the page.
+  takesPort = false;
+  const old = new VideoPresenter({ canvas: canvas(), video: {} });
+  t.after(() => old.close());
+  await old.start();
+  let asked = false;
+  old.receiveFrom({ offMain: true, routeVideo: () => { asked = true; return true; } });
+  assert.equal(asked, false);
+  assert.ok(!old.routed);
+  old.configure({ epoch: 1, codec: 'avc1', description: btoa('\x01'), width: 320, height: 200 });
+  assert.equal(posted.at(-1).type, 'config');
 });

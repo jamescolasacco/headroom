@@ -307,6 +307,7 @@ test('with the socket in a worker, the packets go from there to the worklet; wit
   }
   Object.assign(globalThis, { AudioContext, AudioWorkletNode });
   t.mock.timers.enable({ apis: ['setTimeout'] });
+  const warned = t.mock.method(console, 'warn', () => { });
   const { AudioPlayer } = await import(`../web/js/audio/player.js?socket`);
   const routes = [], trims = [];
   const source = {
@@ -340,6 +341,12 @@ test('with the socket in a worker, the packets go from there to the worklet; wit
   p.ctx.state = 'suspended';
   p.ctx.listeners.statechange();
   assert.equal(p.ctx.resumed, 2, 'resumed when the browser suspends it (no packets come here to do it)');
+  t.mock.timers.tick(1000);
+  assert.equal(p.ctx.resumed, 3, 'and again every second while it stays suspended');
+  p.ctx.state = 'running';
+  p.ctx.listeners.statechange();
+  t.mock.timers.tick(3000);
+  assert.equal(p.ctx.resumed, 3, 'running again: no more tries');
   let told = 0;
   p.addEventListener('opus-unsupported', () => told++);
   routes[0].onOpusUnsupported();
@@ -360,5 +367,15 @@ test('with the socket in a worker, the packets go from there to the worklet; wit
   assert.equal(routes.at(-1), null, 'the worker is told to send them here');
   p.packet({ codec: 1, seq: 5, timeUs: 0, data: new Uint8Array(2880) });
   assert.deepEqual(again.port.sent.slice(3).map(m => [m.type, m.seq]), [['pcm24', 5]]);
+  assert.ok(warned.mock.calls.some(call => /never answered/.test(call.arguments[0])), 'and says so');
+  p.close();
+
+  // The next unmute doesn't wait on that channel again: sound plays from here at once.
+  const routesBefore = routes.length;
+  await p.unlock();
+  p.setEnabled(true);
+  assert.equal(routes.length, routesBefore);
+  assert.equal(p.socketRouted, false);
+  assert.deepEqual(nodes[2].port.sent.map(m => m.type), ['config']);
   p.close();
 });

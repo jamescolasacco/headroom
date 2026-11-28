@@ -16,6 +16,7 @@ export class VideoPresenter extends EventTarget {
     this.mode = null;
     this.worker = null;
     this.core = null;
+    this.caps = null; // what the video worker said it can do
     this.config = null;
     this.width = 0;
     this.height = 0;
@@ -35,6 +36,7 @@ export class VideoPresenter extends EventTarget {
       this.worker = new Worker(new URL('./video-worker.js', import.meta.url), { type: 'module' });
       const caps = await this._workerReply({ type: 'probe' }, 'caps');
       if (this.closed) return;
+      this.caps = caps;
       const canvas = !!this.canvas.transferControlToOffscreen;
       if (caps.decoder && caps.vtg && this.preference !== 'canvas' && (this.preference === 'video' || isWebKit || !canvas)) {
         const { track } = await this._workerReply({ type: 'init', mode: 'vtg' }, 'track');
@@ -113,7 +115,8 @@ export class VideoPresenter extends EventTarget {
    * with the video-config that starts each epoch, whatever this thread is doing.
    */
   receiveFrom(conn) {
-    if (!this.worker || this.routed || this.closed || typeof MessageChannel === 'undefined' || !conn?.offMain) return;
+    // (A video worker that doesn't say it takes a port, say an older copy from the cache, gets everything from here.)
+    if (!this.worker || !this.caps?.port || this.routed || this.closed || typeof MessageChannel === 'undefined' || !conn?.offMain) return;
     const ch = new MessageChannel();
     this.worker.postMessage({ type: 'port', port: ch.port1 }, [ch.port1]);
     this.routed = conn.routeVideo(ch.port2, { optimizeForLatency: !isWebKit, onLost: () => { this.routed = false; } });

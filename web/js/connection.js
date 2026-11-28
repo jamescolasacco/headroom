@@ -36,9 +36,9 @@ class SocketHub {
     this.worker.onmessage = e => this._receive(e.data);
     this.worker.onerror = e => {
       // Before it says it's ready, an error means it couldn't start (no module workers, or not served): no worker.
-      if (!this.ready) { e?.preventDefault?.(); this._fail(); } else console.warn('[conn] socket worker:', e?.message || e);
+      if (!this.ready) { e?.preventDefault?.(); this._fail(`couldn't start (${e?.message || 'error'})`); } else console.warn('[conn] socket worker:', e?.message || e);
     };
-    this.readyTimer = setTimeout(() => { if (!this.ready) this._fail(); }, 6000);
+    this.readyTimer = setTimeout(() => { if (!this.ready) this._fail('never said it was ready'); }, 6000);
   }
 
   post(m, transfer = []) {
@@ -53,13 +53,15 @@ class SocketHub {
   }
 
   /** It never started: its sockets close (the connection tries again, with a socket of its own). */
-  _fail() {
+  _fail(why) {
     if (this.failed) return;
     this.failed = true;
     clearTimeout(this.readyTimer);
+    console.warn(`[conn] socket worker ${why}: the socket stays on this thread`);
     try { this.worker.terminate(); } catch { }
-    for (const s of [...this.sockets.values()]) s._closed({ code: 1006, reason: 'socket worker unavailable', wasClean: false });
+    // (Never started, so none of its sockets reached the network: onFail can give back what they used up.)
     this.onFail?.();
+    for (const s of [...this.sockets.values()]) s._closed({ code: 1006, reason: 'socket worker unavailable', wasClean: false });
   }
 
   dispose() {
@@ -115,7 +117,8 @@ class WorkerSocket {
         this.onopen?.({});
         break;
       case 'error': this.onerror?.({}); break;
-      case 'close': this._closed({ code: m.code, reason: m.reason || '', wasClean: !!m.wasClean }); break;
+      // (thrown: the worker couldn't even make the socket, so nothing went out.)
+      case 'close': this._closed({ code: m.code, reason: m.reason || '', wasClean: !!m.wasClean, thrown: !!m.thrown }); break;
       // A socket that's closing delivers nothing more (as a WebSocket).
       case 'message': if (this.readyState === OPEN) this.onmessage?.({ data: m.data, counted: true }); break;
       case 'frame': if (this.readyState === OPEN) this.onframe?.(m); break;
@@ -166,9 +169,20 @@ export class Connection extends EventTarget {
     const u = new URL(this.host.url);
     u.protocol = u.protocol === 'http:' ? 'ws:' : 'wss:';
     u.pathname = u.pathname.replace(/\/$/, '') + '/ws'; // through the relay: …/r/<device>/ws, or …/c/<code>/ws for a guest
-    // Signed in, entering a code: a one-time ticket, so the computer hears from the relay who this is (used up here).
-    if (this.host.support && !this.host.token && this.host.ticket) { u.searchParams.set('ticket', this.host.ticket); this.host.ticket = null; }
+    // Signed in, entering a code: a one-time ticket, so the computer hears from the relay who this is (used up here;
+    // given back if this attempt never reached the network: _giveBackTicket).
+    if (this.host.support && !this.host.token && this.host.ticket) {
+      u.searchParams.set('ticket', this.host.ticket);
+      this._ticket = this.host.ticket;
+      this.host.ticket = null;
+    }
     return u.toString();
+  }
+
+  /** The attempt that took the ticket never went out (no socket could be made, or its worker never started). */
+  _giveBackTicket() {
+    if (this._ticket && !this.host.ticket) this.host.ticket = this._ticket;
+    this._ticket = null;
   }
 
   _open() {
@@ -180,10 +194,13 @@ export class Connection extends EventTarget {
     this.rttMs = 0;
     this.setState(this.attempt === 0 ? 'connecting' : 'reconnecting', { attempt: this.attempt });
     let ws;
+    this._ticket = null;
     try {
       const hub = this._hub();
-      ws = hub ? new WorkerSocket(hub, this._wsUrl()) : new WebSocket(this._wsUrl());
+      const url = this._wsUrl();
+      ws = hub ? new WorkerSocket(hub, url) : new WebSocket(url);
     } catch (e) {
+      this._giveBackTicket();
       this._scheduleReconnect(e.message);
       return;
     }
@@ -195,6 +212,7 @@ export class Connection extends EventTarget {
     ws.onopen = () => {
       if (this.ws !== ws) return;
       clearTimeout(openTimeout);
+      this._ticket = null; // it went with this connection
       this.lastMessageAt = performance.now();
       const client = { name: this.host.deviceName || deviceLabel(), platform: platformId(), ua: navigator.userAgent.slice(0, 200) };
       // A guest: the first connection uses the code; reconnects use the key from welcome.
@@ -213,6 +231,8 @@ export class Connection extends EventTarget {
       if (this.welcome) this.lostAt ||= Date.now();
       if (this.closedByUser) { this.setState('closed', { reason: 'user' }); return; }
       if (this._fatal) { this.setState('closed', { reason: this._fatal.code, message: this._fatal.message }); return; }
+      // The worker couldn't make a socket at all (it may not be allowed what this page is): sockets here from now on.
+      if (ev.thrown && ws instanceof WorkerSocket) this._hubGone(`couldn't make a socket (${ev.reason})`);
       this._scheduleReconnect(ev.reason || `code ${ev.code}`);
     };
     if (ws instanceof WorkerSocket) {
@@ -234,14 +254,7 @@ export class Connection extends EventTarget {
     if (this._hubState === false || !socketWorkerWanted()) { this._hubState = false; return null; }
     try {
       this._hubState = new SocketHub({
-        // It couldn't start: sockets on this thread from now on, and sound and pictures come here as events again.
-        onFail: () => {
-          this._hubState = false;
-          const { audio, video } = this._routes;
-          this._routes = { audio: null, video: null };
-          audio?.onLost?.();
-          video?.onLost?.();
-        },
+        onFail: () => this._hubGone(), // it couldn't start (it said why)
         onNote: m => { if (m.type === 'opus-unsupported') this._routes.audio?.onOpusUnsupported?.(); },
       });
     } catch (e) {
@@ -250,6 +263,24 @@ export class Connection extends EventTarget {
       return null;
     }
     return this._hubState;
+  }
+
+  /**
+   * No socket worker from now on (it couldn't start, or can't make sockets): sockets on this thread, and sound and
+   * pictures come here as events again. The attempt it failed never went out, so its ticket is given back.
+   */
+  _hubGone(why) {
+    const hub = this._hubState;
+    this._hubState = false;
+    if (hub && why) {
+      console.warn(`[conn] socket worker ${why}: the socket stays on this thread`);
+      hub.dispose();
+    }
+    this._giveBackTicket();
+    const { audio, video } = this._routes;
+    this._routes = { audio: null, video: null };
+    audio?.onLost?.();
+    video?.onLost?.();
   }
 
   /** Whether the socket runs in a worker that can take sound and pictures elsewhere (routeAudio, routeVideo). */
@@ -336,9 +367,9 @@ export class Connection extends EventTarget {
     this._clearTimers();
     if (this.ws) { try { this.ws.close(1000, 'bye'); } catch { } }
     this.ws = null;
-    // (The worker sends that close before it goes.)
+    // (The worker sends that close before it goes.) None after this: closed is for good.
     if (this._hubState) this._hubState.dispose();
-    this._hubState = null;
+    this._hubState = false;
     this._routes = { audio: null, video: null };
     this.setState('closed', { reason: 'user' });
   }

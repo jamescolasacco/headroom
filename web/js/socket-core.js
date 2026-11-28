@@ -16,6 +16,7 @@ import { AudioFeed } from './audio/feed.js';
 import { configMessage } from './video/decoder-core.js';
 
 const OPEN = 1;
+const SOON_MS = 40; // how soon the page hears again while sends are queued
 
 export class SocketCore {
   /**
@@ -39,6 +40,7 @@ export class SocketCore {
     this.lastAt = 0;
     this.buffered = -1;
     this.timer = 0;
+    this.soon = 0;            // a sooner tick while sends are queued
     this.disposed = false;
     this.onexit = null;       // disposed, and every socket closed
   }
@@ -76,7 +78,8 @@ export class SocketCore {
     try {
       ws = new this.WS(url);
     } catch (e) {
-      this.post({ type: 'close', id, code: 1006, reason: e?.message || 'socket failed', wasClean: false });
+      // thrown: this worker can't make the socket at all (the page then makes its own: connection.js)
+      this.post({ type: 'close', id, code: 1006, reason: e?.message || 'socket failed', wasClean: false, thrown: true });
       return;
     }
     ws.binaryType = 'arraybuffer';
@@ -136,7 +139,7 @@ export class SocketCore {
     try { cfg = JSON.parse(text); } catch { return; }
     if (cfg?.t !== 'video-config') return;
     let msg;
-    try { msg = configMessage(cfg, this.video.optimizeForLatency); } catch { return; }
+    try { msg = configMessage(cfg, this.video.optimizeForLatency); } catch (e) { console.warn('[socket] unusable video-config:', e); return; }
     this.video.port.postMessage(msg, [msg.description]);
   }
 
@@ -191,7 +194,8 @@ export class SocketCore {
 
   _stopTicks() {
     clearInterval(this.timer);
-    this.timer = 0;
+    clearTimeout(this.soon);
+    this.timer = this.soon = 0;
   }
 
   /** What the page can't see for itself: bytes that came here, the socket's send buffer, when the last message came. */
@@ -199,6 +203,8 @@ export class SocketCore {
     const ws = this.sockets.get(this.current);
     if (!ws || ws.readyState !== OPEN) return;
     const buffered = ws.bufferedAmount || 0;
+    // While sends are queued, look again soon: the page holds mouse moves back until they've gone (mouse.js).
+    if (buffered && !this.soon) this.soon = setTimeout(() => { this.soon = 0; this._tick(); }, SOON_MS);
     if (!this.bytes && buffered === this.buffered) return;
     this.post({ type: 'tick', id: this.current, bytes: this.bytes, buffered, agoMs: Math.max(0, this.now() - this.lastAt) });
     this.bytes = 0;

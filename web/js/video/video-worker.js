@@ -15,6 +15,7 @@ function handle(m) {
         type: 'caps',
         vtg: typeof VideoTrackGenerator !== 'undefined',
         decoder: typeof VideoDecoder !== 'undefined',
+        port: true, // takes configs and chunks straight from the socket worker ('port'); an older copy can't
       });
       break;
     case 'init':
