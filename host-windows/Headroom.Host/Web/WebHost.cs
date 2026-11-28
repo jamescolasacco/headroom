@@ -86,7 +86,9 @@ public static class WebHost
                     : IPAddress.None;
                 var info = new RelayedViewer(
                     Guest: ctx.Request.Headers["X-Headroom-Guest"].ToString() == "1" || tunnel?.Guest == true,
-                    Country: RelayService.CountryCode(ctx.Request.Headers["X-Headroom-Country"].ToString()) ?? tunnel?.Country);
+                    Country: RelayService.CountryCode(ctx.Request.Headers["X-Headroom-Country"].ToString()) ?? tunnel?.Country,
+                    // Signed in, with a code: who they are comes from the relay's "open" message alone, never a header.
+                    User: tunnel?.User);
                 ctx.Features.Set(info);
             }
 
@@ -302,8 +304,9 @@ public static class WebHost
             // With audio priority a relayed session keeps its loopback hop small: this socket and the tunnel's end of it.
             var tunnel = IsRelayed(ctx) ? RelayService.Tunnel(ctx.Connection.RemotePort)?.Loopback : null;
             var pings = (ctx.Features.Get<Microsoft.AspNetCore.Http.Features.IHttpUpgradeFeature>() as PingUpgradeFeature)?.Pings;
-            var session = new ClientSession(ws, ctx.Connection.RemoteIpAddress, IsRelayed(ctx), IsGuest(ctx), ctx.Features.Get<RelayedViewer>()?.Country,
-                socket, tunnel, pings);
+            var viewer = ctx.Features.Get<RelayedViewer>();
+            var session = new ClientSession(ws, ctx.Connection.RemoteIpAddress, IsRelayed(ctx), IsGuest(ctx), viewer?.Country,
+                socket, tunnel, pings, viewer?.User);
             await session.RunAsync(lifetime.ApplicationStopping);
         });
 
@@ -318,10 +321,15 @@ public static class WebHost
         {
             host = HostInfo.Describe(),
             port = c.Port,
-            sessions = SessionManager.Active.Where(s => s.Device != null).Select(s => new
+            sessions = SessionManager.Active.Where(s => s.Device != null).Select(s =>
             {
-                id = s.Id, device = s.Device?.Name, deviceId = s.Device?.Id, guest = s.Rights.Guest,
-                remoteAddress = s.RemoteAddress, country = s.Country, connectedAt = s.ConnectedAt, rights = s.Rights.Json,
+                var person = s.Person;
+                return new
+                {
+                    id = s.Id, device = s.Device?.Name, deviceId = s.Device?.Id,
+                    person = person?.Json, label = person?.Label ?? s.Device?.Name,
+                    guest = s.Rights.Guest, remoteAddress = s.RemoteAddress, country = s.Country, connectedAt = s.ConnectedAt, rights = s.Rights.Json,
+                };
             }).ToList(),
             elevated = Input.InputInjector.IsSystem,
             serviceInstalled = Service.ServiceInstaller.Exists(),
@@ -353,8 +361,11 @@ public static class WebHost
     /// <summary>Arrived on the private port where RelayService delivers the relay's tunnels.</summary>
     public static bool IsRelayed(HttpContext ctx) => RelayService.LocalPort != 0 && ctx.Connection.LocalPort == RelayService.LocalPort;
 
-    /// <summary>What the relay said about a relayed viewer (set by the first middleware, only on the relay listener).</summary>
-    private sealed record RelayedViewer(bool Guest, string? Country);
+    /// <summary>
+    /// What the relay said about a relayed viewer (set by the first middleware, only on the relay listener). User: who they
+    /// are, signed in to Headroom with a guest code.
+    /// </summary>
+    private sealed record RelayedViewer(bool Guest, string? Country, Person? User);
 
     /// <summary>Came with a guest code (the relay's /c/&lt;code&gt;/): only this PC's name and the session are available.</summary>
     public static bool IsGuest(HttpContext ctx) => IsRelayed(ctx) && ctx.Features.Get<RelayedViewer>()?.Guest == true;

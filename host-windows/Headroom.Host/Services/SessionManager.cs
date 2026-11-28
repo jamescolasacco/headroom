@@ -11,6 +11,8 @@ public static class SessionManager
 {
     private static readonly object Gate = new();
     private static readonly List<ClientSession> Sessions = new();
+    /// <summary>One "people" list at a time, so no session gets an older list after a newer one (someone joining as another leaves).</summary>
+    private static readonly object PeopleGate = new();
     private static Thread? _powerThread;
     private static readonly AutoResetEvent PowerSignal = new(false);
 
@@ -40,6 +42,7 @@ public static class SessionManager
         // shows Windows nothing to capture, and the viewer would have no picture to start the stream with.
         Input.InputInjector.Instance.WakeDisplay();
         Changed?.Invoke();
+        PeopleChanged();
     }
 
     public static void Unregister(ClientSession s)
@@ -53,10 +56,29 @@ public static class SessionManager
         }
         PowerSignal.Set();
         Changed?.Invoke();
+        PeopleChanged();
         if (last && ConfigStore.Current.LockOnDisconnect)
         {
             Log.Info("session", "last viewer left; locking workstation");
             Input.InputInjector.Instance.LockWorkstation();
+        }
+    }
+
+    /// <summary>Tells every session who is connected now (the "people" message: each viewer shows who joined and who left).</summary>
+    public static void PeopleChanged()
+    {
+        lock (PeopleGate)
+        {
+            var all = new List<(ClientSession Session, Person Who)>();
+            foreach (var s in Active)
+                if (!s.Leaving && s.Person is { } p) all.Add((s, p));
+            var people = all.Select(x =>
+            {
+                var j = x.Who.Json;
+                j["id"] = x.Session.Id;
+                return j;
+            }).ToList();
+            foreach (var (s, _) in all) s.SendPeople(people);
         }
     }
 

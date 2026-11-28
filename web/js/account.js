@@ -71,9 +71,15 @@ export async function serverInfo(server) {
   } catch (e) { return e.unreachable && !e.notHeadroom ? undefined : null; }
 }
 
+/** What a sign-in keeps of its account: who it is (username, email, picture seed) and the username's state. */
+const identity = acct => ({
+  email: acct.email, username: acct.username || null, avatar: acct.avatar || null, usernameAuto: !!acct.usernameAuto,
+  usernameChangeAfter: acct.usernameChangeAfter || null, usernameNeedsPassword: acct.usernameNeedsPassword !== false,
+});
+
 function remember(server, r) {
   const a = {
-    server, token: r.token, email: r.account.email, accountId: r.account.id,
+    server, token: r.token, ...identity(r.account), accountId: r.account.id,
     deviceId: r.device.id, deviceName: r.device.name, computers: [], fetchedAt: 0, passwordWeak: !!r.passwordWeak,
   };
   saveAccount(a);
@@ -106,6 +112,36 @@ export async function signOut() {
 
 /** Forgets the sign-in on this device without telling the server (it's already gone there). */
 export const forget = () => saveAccount(null);
+
+/**
+ * Brings who this sign-in is up to date (a username chosen or changed on another device; sign-ins from before
+ * usernames). Returns the account, or null if it couldn't (offline, signed out meanwhile).
+ */
+export async function refreshMe() {
+  const started = loadAccount();
+  if (!started) return null;
+  try {
+    const { account } = await call(started.server, '/api/account/me', { token: started.token });
+    const a = loadAccount();
+    if (!a || a.token !== started.token) return null;
+    Object.assign(a, identity(account));
+    saveAccount(a);
+    return a;
+  } catch { return null; }
+}
+
+/** Chooses a username (the account server checks it). Updates this sign-in with the answer. */
+export async function setUsername(a, username, password) {
+  const r = await call(a.server, '/api/account/username', { method: 'POST', token: a.token, body: { username, password } });
+  updateAccount(identity(r.account));
+  return r.account;
+}
+
+/** The identity fields of an account from the server (username, email, picture seed, the username's state). */
+export const accountIdentity = identity;
+
+/** A one-time ticket that tells a computer, through the relay, who is entering its code (signed in). */
+export const joinTicket = a => call(a.server, '/api/account/ticket', { method: 'POST', token: a.token }).then(r => r.ticket);
 
 // ------------------------------------------------------------------ devices
 

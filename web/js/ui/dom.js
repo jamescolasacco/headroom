@@ -60,6 +60,31 @@ export function trackWindowFront() {
 }
 
 /**
+ * How the page was last used, on <html data-input>: "pointer" after a tap or click, "keys" after a key that moves
+ * around the page. Focus the page moves by itself (a dialog closing, coming back from a session) then draws its ring
+ * only for keyboard users (app.css): Safari draws one after a tap too. The control last pressed is kept, because
+ * Safari doesn't focus a button you tap: confirmAction goes back to it.
+ */
+let pressed = null;
+export function trackInput() {
+  const root = document.documentElement;
+  const set = kind => { if (root.dataset.input !== kind) root.dataset.input = kind; };
+  addEventListener('pointerdown', e => {
+    set('pointer');
+    pressed = e.target?.closest?.(CONTROL) || null;
+  }, true);
+  addEventListener('keydown', e => {
+    if (e.metaKey || e.ctrlKey || e.altKey || MODIFIERS.has(e.key)) return; // a shortcut, or a modifier on its own
+    // Typing in a field isn't moving around (a phone's keyboard types too); Tab and Escape always are.
+    if (e.key === 'Tab' || e.key === 'Escape' || !typingIn(e.target)) set('keys');
+  }, true);
+}
+const CONTROL = 'button, a[href], input, select, textarea, summary, [tabindex]:not([tabindex="-1"])';
+const MODIFIERS = new Set(['Shift', 'Control', 'Alt', 'Meta', 'CapsLock', 'Fn']);
+const typingIn = el => !!el?.matches?.('textarea, [contenteditable]:not([contenteditable="false"]), '
+  + 'input:not([type=checkbox], [type=radio], [type=button], [type=submit], [type=reset], [type=range], [type=color], [type=file])');
+
+/**
  * Tells screen readers about something that changed, politely. The region (#announcer) is always in the page and
  * starts empty, so every update is read; clearing it first makes a repeated message read again.
  */
@@ -94,9 +119,10 @@ function pauseToast() {
 }
 /**
  * A short message at the bottom of the screen, on every screen. It sits in the top layer (a popover) so it also
- * shows above an open dialog, and it is announced. Longer messages stay longer.
+ * shows above an open dialog, and it is announced. Longer messages stay longer. `lead`: an element before the words
+ * (a person's picture, for who joined).
  */
-export function toast(message, ms) {
+export function toast(message, ms, lead) {
   const el = document.getElementById('toast');
   if (!el) return;
   if (!toastWired) {
@@ -106,7 +132,8 @@ export function toast(message, ms) {
     document.addEventListener('visibilitychange', () => { if (document.hidden) pauseToast(); else if (!toastTimer && el.textContent) armToast(el); });
     el.addEventListener('toggle', e => { if (e.newState === 'closed') { el.hidden = true; el.textContent = ''; clearTimeout(toastTimer); toastTimer = 0; } });
   }
-  el.textContent = message;
+  if (lead) el.replaceChildren(lead, message); else el.textContent = message;
+  el.classList?.toggle('has-lead', !!lead);
   el.hidden = false;
   if (el.showPopover && !el.matches(':popover-open')) { try { el.showPopover(); } catch { } }
   announce(message);
@@ -174,12 +201,20 @@ export function busy(button, busyLabel) {
 let sheetClose = null;
 
 /**
- * The way out of a dialog or sheet, in its top corner: a sticky strip with no height of its own holds it, so it stays
- * in view while a tall one scrolls (on a phone, its other buttons can be a long scroll away).
+ * The way out of a dialog or sheet, in its top corner: a sticky strip holds it, so it stays in view while a tall one
+ * scrolls (on a phone, its other buttons can be a long scroll away). In a dialog, once it scrolls, the strip turns
+ * solid with the dialog's name in it, and the rows pass under it instead of under a floating button.
  */
-function closeStrip(cls, onClick) {
+function closeStrip(cls, onClick, title = '') {
   return h('div', { class: 'close-strip' },
+    title ? h('span', { class: 'strip-title', 'aria-hidden': 'true' }, title) : null,
     h('button', { type: 'button', class: `icon-btn ${cls}`, 'aria-label': 'Close', onclick: onClick }, svg('<path d="M18 6 6 18M6 6l12 12"/>', 20)));
+}
+/** Marks a dialog scrolled (its close strip turns solid) while it isn't at the top. */
+function trackScrolled(dlg) {
+  const mark = () => dlg.classList.toggle('scrolled', dlg.scrollTop > 4);
+  dlg.onscroll = mark;
+  mark();
 }
 
 /**
@@ -281,7 +316,8 @@ export function dialog(build) {
   return new Promise(resolve => {
     const done = v => { dlg.close(); resolve(v); };
     build(dlg, done);
-    dlg.prepend(closeStrip('dlg-close', () => done()));
+    dlg.prepend(closeStrip('dlg-close', () => done(), dlg.querySelector('h2')?.textContent || ''));
+    trackScrolled(dlg);
     // Outside it is the backdrop (the click lands on the dialog element itself, beyond its box). A press that started
     // inside, like selecting text and letting go outside, doesn't count.
     const outside = e => {
@@ -305,16 +341,55 @@ export function dialog(build) {
     const first = dlg.querySelector('[autofocus]') || title;
     first?.focus({ preventScroll: true });
     dlg.scrollTop = 0;
+    dlg.classList.remove('scrolled');
   });
 }
 
-export function confirmDialog(title, message, okLabel = 'Continue', danger = false) {
-  return dialog((dlg, done) => {
-    dlg.append(h('div', { class: 'body' },
-      h('h2', {}, title), h('p', { class: 'muted' }, message),
-      h('div', { class: 'actions' },
-        h('button', { type: 'button', onclick: () => done(false) }, 'Cancel'),
-        h('button', { type: 'button', class: danger ? 'danger' : 'primary', onclick: () => done(true) }, okLabel))));
+/**
+ * Asks before something hard to undo (removing a device, signing a browser out, deleting the account): its own small
+ * dialog over whatever is open, with the question, what it means, and one red button; the X at the top or a click
+ * outside cancel. On a phone it rises from the bottom, away from the row that was tapped, and it ignores presses for
+ * its first half second, so the second tap of a double tap can't confirm. Resolves true once confirmed. `run`, when
+ * given, is awaited with the button busy (and an error it throws is shown in the dialog).
+ */
+export function confirmAction({ title, message, confirm, run }) {
+  const dlg = document.getElementById('dlg-confirm');
+  if (!dlg) return Promise.resolve(false);
+  // The button that asked: after a tap Safari leaves focus on whatever held it (often the dialog underneath).
+  const opener = document.documentElement.dataset.input === 'pointer' && pressed?.isConnected ? pressed : document.activeElement;
+  return new Promise(resolve => {
+    let settled = false;
+    const finish = v => { if (settled) return; settled = true; if (dlg.open) dlg.close(); resolve(v); };
+    const err = h('p', { class: 'form-error', role: 'alert' });
+    const go = h('button', { type: 'button', class: 'danger-fill' }, confirm);
+    const heading = h('h2', { id: nextId('confirm'), tabindex: '-1' }, title);
+    const opened = performance.now();
+    go.onclick = async () => {
+      if (performance.now() - opened < 500 || go.getAttribute('aria-disabled') === 'true') return;
+      if (!run) { finish(true); return; }
+      err.textContent = '';
+      const restore = busy(go, 'Working…');
+      try { await run(); finish(true); } catch (e) { err.textContent = e?.body?.message || e?.message || String(e); restore?.(); }
+    };
+    dlg.replaceChildren(
+      closeStrip('dlg-close', () => finish(false)),
+      h('div', { class: 'body' }, heading, message ? h('p', { class: 'muted' }, message) : null, err, h('div', { class: 'actions' }, go)));
+    dlg.setAttribute('aria-labelledby', heading.id);
+    const outside = e => {
+      const r = dlg.getBoundingClientRect();
+      return e.target === dlg && (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom);
+    };
+    let pressedOutside = false;
+    dlg.onpointerdown = e => { pressedOutside = outside(e); };
+    dlg.onclick = e => { if (pressedOutside && outside(e)) finish(false); pressedOutside = false; };
+    dlg.onclose = () => {
+      if (!settled) { settled = true; resolve(false); }
+      // Back to the button that asked; it may be gone (the row it removed): then to the heading of what's open under.
+      const back = opener?.isConnected && opener.focus ? opener : document.querySelector('dialog[open]:not(#dlg-confirm) h2');
+      back?.focus({ preventScroll: true });
+    };
+    dlg.showModal();
+    heading.focus({ preventScroll: true }); // read from the top; Enter can't confirm by accident
   });
 }
 

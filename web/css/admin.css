@@ -65,6 +65,8 @@ select.inline { width: auto; min-width: 150px; min-height: 38px; padding: 6px 10
 .me-text .title { font: 600 26px/1.15 var(--display); letter-spacing: -0.02em; margin: 0; }
 .me-text .me-sub { margin: 6px 0 0; color: var(--ink-2); max-width: 46ch; }
 .me-badges { margin-top: var(--s4); }
+.me-actions { margin-top: var(--s3); }
+.me-actions:empty { display: none; }
 .badge {
   display: inline-flex; align-items: center; gap: 7px; height: 26px; padding: 0 10px; border-radius: 8px;
   font-size: var(--t-meta); font-weight: 500; background: var(--wash); box-shadow: inset 0 0 0 1px var(--rim); color: var(--ink-2);
@@ -86,6 +88,9 @@ select.inline { width: auto; min-width: 150px; min-height: 38px; padding: 6px 10
 .list .li .main { flex: 1 1 260px; min-width: 0; }
 .list .li .t { font-weight: 500; }
 .list .li .s { font-size: var(--t-small); color: var(--ink-2); margin-top: 2px; }
+/* someone connected: their picture, then who and from where */
+.list .li.person-row .main { flex-basis: 220px; }
+.list .li.person-row > .avatar { align-self: flex-start; margin-top: 2px; }
 .list .empty { color: var(--ink-3); padding: var(--s2) 0; }
 
 /* ------------------------------------------------------------------ someone wants to connect (warm, and unmistakable) */
@@ -95,7 +100,8 @@ select.inline { width: auto; min-width: 150px; min-height: 38px; padding: 6px 10
   box-shadow: inset 0 0 0 1px var(--lamp-rim), 0 0 0 4px var(--lamp-wash), 0 22px 60px -28px color-mix(in srgb, var(--lamp) 60%, transparent);
 }
 .request-head { display: flex; gap: var(--s3); align-items: flex-start; }
-.request-head svg { width: 22px; height: 22px; flex: none; margin-top: 3px; fill: none; stroke: var(--lamp); stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+.request-head > svg { width: 22px; height: 22px; flex: none; margin-top: 3px; fill: none; stroke: var(--lamp); stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+.request-head > .avatar { margin-top: 1px; }
 .request-head h3 { font: 600 var(--t-h3)/1.25 var(--display); letter-spacing: -0.01em; margin: 0; overflow-wrap: anywhere; }
 .request-head p { margin: var(--s1) 0 0; color: var(--ink-2); }
 .request-warning {
@@ -119,6 +125,23 @@ label.check input { width: 20px; height: 20px; margin: 0; accent-color: var(--pr
 /* ------------------------------------------------------------------ let someone connect: the code, on this computer's screen */
 /* the page's only content: no panel around it (the code's screen is the surface) */
 .card.share { padding: 0; background: none; box-shadow: none; margin-top: var(--s2); }
+/* The code's screen is there before the code: dark glass with ••• ••• ••• and Create a code in it; creating one lights
+   it up in place (Copy code where Create a code was), with the QR on the screen's right. */
+.share-screen { margin-top: var(--s4); padding: var(--s5); max-width: none; } /* as wide as the warning under it */
+.code-screen.unlit { background: linear-gradient(118deg, #0f1218 0 44%, #171b24 50%, #0f1218 57%); box-shadow: inset 0 0 0 1px rgba(255, 255, 255, .11); }
+.code-screen.unlit .code-big { color: rgba(238, 241, 246, .3); text-shadow: none; letter-spacing: .1em; }
+.screen-grid { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: var(--s5); align-items: center; }
+.screen-actions { display: flex; flex-wrap: wrap; gap: var(--s2); margin-top: var(--s5); }
+.code-screen .screen-actions button:not(.primary) { border-color: rgba(255, 255, 255, .3); color: #fff; }
+.code-screen .screen-actions button.primary { background: var(--l-hi); color: #031426; }
+.code-screen.unlit .screen-actions button.primary { background: var(--primary); color: var(--on-primary); }
+@media (hover: hover) and (pointer: fine) {
+  :where(html:not([data-bg])) .code-screen .screen-actions button:not(.primary):hover { background: rgba(255, 255, 255, .1); border-color: rgba(255, 255, 255, .5); }
+  :where(html:not([data-bg])) .code-screen .screen-actions button.primary:hover { background: #fff; }
+}
+.share-screen .share-qr .qr { box-shadow: none; }
+.qr-slot { width: 136px; aspect-ratio: 1; border-radius: 14px; box-shadow: inset 0 0 0 1.5px rgba(255, 255, 255, .14); }
+.where-line { margin: var(--s3) 0 0; color: var(--ink-2); font-size: var(--t-label); max-width: 66ch; }
 .share-grid { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: var(--s5); align-items: start; }
 .code-screen { margin-bottom: var(--s4); }
 .code-screen .code-label { margin: 0; font-size: var(--t-label); font-weight: 500; color: rgba(238, 241, 246, .86); }
@@ -161,6 +184,7 @@ label.check input { width: 20px; height: 20px; margin: 0; accent-color: var(--pr
 .switch input:checked + span { background: var(--l-mid); box-shadow: inset 0 0 0 1px rgba(255, 255, 255, .18), 0 0 14px -2px color-mix(in srgb, var(--l-glow) 70%, transparent); }
 .switch input:checked + span::after { transform: translateX(18px); background: #fff; }
 .switch input:focus-visible + span { outline: 2px solid var(--focus); outline-offset: 2px; }
+html[data-input="pointer"] .switch input:focus-visible + span { outline: none; } /* as app.css: rings are for keys */
 @media (prefers-reduced-motion: reduce) { .switch span, .switch span::after { transition: none; } }
 
 /* messages */
@@ -178,7 +202,16 @@ label.check input { width: 20px; height: 20px; margin: 0; accent-color: var(--pr
 /* forms in the window */
 form.signin label.field:first-child, form.name-form label.field:first-child { margin-top: 0; }
 form.signin .row, form.name-form .row { margin-top: var(--s4); }
-form.signin input, form.name-form input { max-width: 420px; }
+form.signin input { max-width: 420px; }
+/* this computer's name: a box sized for a name, Save beside it */
+.name-row { display: flex; gap: var(--s2); align-items: center; flex-wrap: wrap; }
+.name-row input { flex: 0 1 28ch; width: 28ch; min-width: 0; }
+/* the picture sits in the line, so the name keeps the row's baseline (the label beside it lines up) */
+.signed-in-as { overflow-wrap: anywhere; }
+.signed-in-as .avatar { vertical-align: middle; margin: -6px 8px -4px 0; }
+/* settings: rows only as wide as a label and its switch need; a whole row flips its switch */
+.content section.settings { max-width: 540px; }
+label.switch-row { cursor: pointer; }
 
 /* ------------------------------------------------------------------ narrow windows and phones */
 @media (max-width: 720px) {
@@ -194,6 +227,8 @@ form.signin input, form.name-form input { max-width: 420px; }
   .face.me { max-width: 280px; }
   .share-grid { grid-template-columns: 1fr; }
   .share-qr { justify-items: start; }
+  .screen-grid { grid-template-columns: minmax(0, 1fr); }
+  .qr-slot { display: none; }
   .card { padding: var(--s4); }
   .request-actions button { flex: 1 1 100px; min-width: 0; }
   .kv { grid-template-columns: 1fr; gap: 2px; }

@@ -55,6 +55,9 @@ public sealed class AccountLink
     public string DeviceId { get; set; } = "";
     public string Token { get; set; } = "";
     public List<AccountDevice> Devices { get; set; } = new();
+    /// <summary>The owner's username and picture seed, as the account server says at each check-in (null from older servers).</summary>
+    public string? Username { get; set; }
+    public string? Avatar { get; set; }
 }
 
 /// <summary>A sign-in of the account (a browser, a phone, Headroom Viewer), as the account server describes it to this computer.</summary>

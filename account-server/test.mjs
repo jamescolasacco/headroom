@@ -12,7 +12,7 @@ import { fileURLToPath } from 'node:url';
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'headroom-accounts-'));
 process.env.DATA_DIR = dir;
 process.env.BREACH_CHECK = 'off'; // no network in tests
-const { createApp, Store, totpCode, passwordProblem } = await import('./server.mjs');
+const { createApp, Store, totpCode, passwordProblem, usernameProblem, usernameReserved, usernameSkeleton, suggestUsername } = await import('./server.mjs');
 const store = new Store(dir);
 // Email goes to an in-memory inbox.
 const inbox = new Map();
@@ -263,6 +263,130 @@ await test('a disabled account can\'t sign in or be used', async () => {
   assert.equal((await call('POST', '/api/account/login', { email: 'legacy@example.com', password: 'old style secret words' })).body.error, 'disabled');
   assert.equal((await call('GET', '/api/account/me', null, s.token)).body.error, 'disabled');
 });
+
+// ------------------------------------------------------------------------------------------ usernames
+await test('usernames: the rules (form, look-alikes, reserved words, slurs)', async () => {
+  for (const ok of ['robin', 'ann.lee', 'j_doe2', 'abc', 'a'.repeat(20)]) assert.equal(usernameProblem(ok), null, ok);
+  assert.equal(usernameProblem('Rob_In'), null); // one form: it's lowercased
+  for (const bad of ['ab', 'a'.repeat(21), '1abc', '_abc', 'a__b', 'a._b', 'abc.', 'ab-c', 'äbc', 'ab c']) assert.ok(usernameProblem(bad), bad);
+  assert.equal(usernameSkeleton('rob_in'), usernameSkeleton('robin'));
+  assert.equal(usernameSkeleton('r.obin'), usernameSkeleton('robin'));
+  assert.equal(usernameSkeleton('b0b'), usernameSkeleton('bob'));
+  assert.equal(usernameSkeleton('wi11'), usernameSkeleton('will'));
+  assert.equal(usernameSkeleton('rnary'), usernameSkeleton('mary'));
+  assert.equal(usernameSkeleton('vvalt'), usernameSkeleton('walt'));
+  for (const r of ['admin', 'support', 'headroom', 'microsoftsupport', 'micr0soft_help', 'rnicrosoft', 'app1e.care', 'paypal_team', 'guest', 'everyone'])
+    assert.ok(usernameReserved(r), r);
+  for (const fine of ['robin', 'alex', 'maximilian.rosenberg']) assert.equal(usernameReserved(fine), false, fine);
+});
+await test('usernames: suggested from the email, fitted to the rules, numbered when taken', async () => {
+  assert.equal(suggestUsername('robin@example.com'), 'robin');
+  assert.equal(suggestUsername('Ann.Lee+work@x.org'), 'ann.lee');
+  assert.equal(suggestUsername('jo-hn..doe@x.org'), 'jo_hn.doe');
+  assert.equal(suggestUsername('42.bob@x.org'), 'bob');
+  assert.equal(suggestUsername('averyveryverylongemailname@x.org'), 'averyveryverylongema');
+  assert.equal(suggestUsername('robin@example.com', n => n === 'robin'), 'robin2');
+  assert.equal(suggestUsername('robin@example.com', n => /^robin\d?$/.test(n)), 'robin10');
+  assert.match(suggestUsername('12345@x.org'), /^user\d{4}$/);
+  assert.match(suggestUsername('support@company.com'), /^user\d{4}$/);
+  assert.match(suggestUsername('al@x.org'), /^user\d{4}$/);
+});
+await test('usernames: accounts made before them get one from their email on start, after a backup; nothing else changes', async () => {
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'headroom-names-'));
+  const accounts = [
+    { id: 'a1', email: 'robin@example.com', password: { algorithm: 'scrypt' }, created: '2026-01-01T00:00:00.000Z', totpEnabled: true },
+    { id: 'a2', email: 'rob_in@example.org', password: { algorithm: 'scrypt' }, created: '2026-01-02T00:00:00.000Z' },
+    { id: 'a3', email: 'admin@company.com', password: { algorithm: 'scrypt' } },
+    { id: 'a4', email: 'kept@x.org', username: 'keeper', password: { algorithm: 'scrypt' } },
+  ];
+  const original = JSON.stringify({ version: 2, accounts, devices: [{ id: 'd1', accountId: 'a1' }], computers: [], relayIds: { x: '1' } });
+  fs.writeFileSync(path.join(d, 'db.json'), original);
+  // Only looking (list-users beside a running server): nothing is assigned or written.
+  new Store(d, { readOnly: true });
+  assert.equal(fs.readFileSync(path.join(d, 'db.json'), 'utf8'), original);
+  assert.equal(fs.readdirSync(d).filter(f => /^db\.backup-/.test(f)).length, 0);
+  const s = new Store(d);
+  const byId = id => s.account(id);
+  assert.equal(s.data.version, 2);
+  assert.equal(byId('a1').username, 'robin');
+  assert.equal(byId('a2').username, 'rob_in2'); // "rob_in" looks like "robin"
+  assert.match(byId('a3').username, /^user\d{4}$/);
+  assert.equal(byId('a4').username, 'keeper');
+  assert.ok(['a1', 'a2', 'a3'].every(id => byId(id).usernameAuto === true));
+  assert.equal(byId('a1').totpEnabled, true);
+  assert.deepEqual(s.data.devices, [{ id: 'd1', accountId: 'a1' }]);
+  assert.deepEqual(s.data.relayIds, { x: '1' });
+  const backups = fs.readdirSync(d).filter(f => /^db\.backup-\d+\.json$/.test(f));
+  assert.equal(backups.length, 1);
+  assert.equal(fs.readFileSync(path.join(d, backups[0]), 'utf8'), original);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(d, 'db.json'), 'utf8')).accounts[0].username, 'robin'); // saved
+  new Store(d); // starting again changes nothing and copies nothing
+  assert.equal(fs.readdirSync(d).filter(f => /^db\.backup-/.test(f)).length, 1);
+  fs.rmSync(d, { recursive: true, force: true });
+});
+await test('usernames: a new account gets one at once; it can be chosen right after signing up, without the password', async () => {
+  const me = (await call('GET', '/api/account/me', null, viewer.token)).body.account;
+  assert.equal(me.username, 'sam');
+  assert.equal(me.usernameAuto, true);
+  assert.match(me.avatar, /^[0-9a-f]{16}$/);
+  assert.equal(me.usernameChangeAfter, null);
+  const before = inbox.get(SAM).length;
+  const r = await call('POST', '/api/account/username', { username: 'Sam.Rivera' }, viewer.token);
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.equal(r.body.account.username, 'sam.rivera');
+  assert.equal(r.body.account.usernameAuto, false);
+  assert.ok(Date.parse(r.body.account.usernameChangeAfter) > Date.now() + 29 * 86_400_000);
+  assert.equal(inbox.get(SAM).length, before); // no email for the first choice
+  assert.equal(store.accountByUsername('sam.rivera').email, SAM);
+});
+await test('usernames: taken, look-alike, held and reserved names all read the same', async () => {
+  const vic = (await call('POST', '/api/account/login', { email: 'vic@example.com', password: 'maple orbit seventy 9' })).body;
+  const vicPw = 'maple orbit seventy 9';
+  for (const name of ['sam.rivera', 'Sam_Rivera', 'sam.r1vera', 'samrivera', 'microsoft.help', 'support']) {
+    const r = await call('POST', '/api/account/username', { username: name, password: vicPw }, vic.token);
+    assert.equal(r.status, 409, name);
+    assert.equal(r.body.message, 'That username isn\'t available.');
+  }
+  const bad = await call('POST', '/api/account/username', { username: '9lives', password: vicPw }, vic.token);
+  assert.equal(bad.body.error, 'bad-username');
+  assert.equal(bad.body.message, 'Start with a letter.');
+  assert.equal((await call('POST', '/api/account/logout', null, vic.token)).status, 200);
+});
+await test('usernames: later changes need the password, wait 30 days, hold the old name 30 days, and email the owner', async () => {
+  const acct = store.accountByEmail(SAM);
+  assert.equal((await call('POST', '/api/account/username', { username: 'sammy' }, viewer.token)).body.error, 'bad-credentials');
+  const soon = await call('POST', '/api/account/username', { username: 'sammy', password: PW }, viewer.token);
+  assert.equal(soon.status, 403);
+  assert.equal(soon.body.error, 'too-soon');
+  assert.match(soon.body.message, /^You can change your username again on \d{1,2} \w{3} \d{4}\.$/);
+  acct.usernameChanged = new Date(Date.now() - 31 * 86_400_000).toISOString();
+  const r = await call('POST', '/api/account/username', { username: 'sammy', password: PW }, viewer.token);
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.match(lastMail(SAM).subject, /username was changed/);
+  assert.match(lastMail(SAM).text, /now sammy \(it was sam\.rivera\)/);
+  // Nobody else can take the old one for 30 days...
+  assert.equal(store.usernameTaken('sam.rivera', 'someone-else'), true);
+  assert.equal(store.usernameTaken('sam.rivera', 'someone-else', Date.now() + 31 * 86_400_000), false);
+  // ...and going back to it is allowed at once (without starting the wait again).
+  const back = await call('POST', '/api/account/username', { username: 'sam.rivera', password: PW }, viewer.token);
+  assert.equal(back.status, 200, JSON.stringify(back.body));
+  assert.equal(store.usernameTaken('sammy', 'someone-else'), true);
+});
+await test('usernames: 20 tries an hour per account', async () => {
+  let last;
+  for (let i = 0; i < 21; i++) last = await call('POST', '/api/account/username', { username: `x${i}!`, password: PW }, viewer.token);
+  assert.equal(last.status, 429);
+  assert.equal(last.body.error, 'rate-limited');
+});
+await test('usernames: computers learn their owner\'s username, email and picture seed', async () => {
+  const r = await call('POST', '/api/computer/heartbeat', {
+    hostId: 'host-1', name: 'Studio iMac', os: 'macos', urls: ['https://studio.local:7443/'], spki: 'c3BraQ==', fingerprint: 'AAAA BBBB',
+  }, computer.token);
+  assert.deepEqual(Object.keys(r.body.account).sort(), ['avatar', 'email', 'id', 'name']);
+  assert.equal(r.body.account.name, 'sam.rivera');
+  assert.equal(r.body.account.email, SAM);
+  assert.equal(r.body.account.avatar, (await call('GET', '/api/account/me', null, viewer.token)).body.account.avatar);
+});
 await test('the web app is served with security headers (Turnstile allowed, nothing else)', async () => {
   const r = await fetch(base + '/');
   const csp = r.headers.get('content-security-policy') || '';
@@ -425,6 +549,26 @@ await test('guest codes: a device gets a 4-digit slot; /c/<slot>/ reaches it, ma
   assert.equal(seen.at(-1).guest, '1');
   assert.equal(guestHost.lastOpen.guest, true);
   assert.equal(guestHost.lastOpen.client, '127.0.0.1');
+  assert.equal(guestHost.lastOpen.user, undefined);
+});
+await test('guest codes: signed in, a one-time ticket tells the computer who is asking (the ticket never reaches it)', async () => {
+  const join = async query => {
+    const ws = new WebSocket(`${wsBase}/c/${slot}/ws${query}`);
+    await new Promise((resolve, reject) => { ws.onopen = () => ws.send('hi'); ws.onmessage = resolve; ws.onerror = () => reject(new Error('websocket failed')); });
+    ws.close();
+    return { open: guestHost.lastOpen, url: seen.at(-1).url };
+  };
+  const { ticket } = (await call('POST', '/api/account/ticket', null, viewer.token)).body;
+  assert.match(ticket, /^[\w-]{32}$/);
+  const me = (await call('GET', '/api/account/me', null, viewer.token)).body.account;
+  const first = await join(`?ticket=${ticket}&v=2`);
+  assert.deepEqual(first.open.user, { name: me.username, email: SAM, avatar: me.avatar });
+  assert.equal(first.url, '/ws?v=2');
+  const again = await join(`?ticket=${ticket}`); // used: a guest like any other
+  assert.equal(again.open.user, undefined);
+  assert.equal(again.url, '/ws');
+  assert.equal((await join('?ticket=made-up')).open.user, undefined);
+  assert.equal((await call('POST', '/api/account/ticket', null, computer.token)).status, 403); // only people's sign-ins
 });
 await test('guest codes: only the session goes through a code (no files before the device accepts)', async () => {
   for (const p of ['/api/files/list', '/api/me', '/', '/api/admin/status']) assert.equal((await getJson(`/c/${slot}${p}`)).status, 403, p);
@@ -566,6 +710,7 @@ await test('deleting the account needs the password and removes everything', asy
   assert.equal((await call('POST', '/api/account/delete', { password: PW }, viewer.token)).status, 200);
   assert.match(lastMail(SAM).subject, /deleted/);
   assert.equal(store.accountByEmail(SAM), undefined);
+  assert.equal(store.usernameTaken('sam.rivera', null), true); // nobody can be them for 30 days
   assert.equal((await call('GET', '/api/account/me', null, viewer.token)).status, 401);
 });
 await test('no secrets in the database', async () => {
@@ -600,7 +745,10 @@ await test('CLI: add, list, disable and delete accounts (the operator\'s tools)'
   const run = (...args) => spawnSync(process.execPath, [fileURLToPath(new URL('./server.mjs', import.meta.url)), ...args],
     { input: PW + '\n', env: { ...process.env, DATA_DIR: cliDir }, encoding: 'utf8' });
   assert.equal(run('add-user', 'Op@Example.com').status, 0);
-  assert.match(run('list-users').stdout, /op@example\.com/);
+  assert.match(run('list-users').stdout, /op@example\.com\s+user\d{4}\s/); // "op" is too short to be a username
+  assert.equal(run('set-username', 'op@example.com', 'Night.Owl').status, 0);
+  assert.match(run('list-users').stdout, /op@example\.com\s+night\.owl\s/);
+  assert.equal(run('set-username', 'op@example.com', '1bad').status, 1);
   assert.equal(run('disable-user', 'op@example.com').status, 0);
   assert.match(run('list-users').stdout, /DISABLED/);
   assert.equal(run('delete-user', 'op@example.com').status, 0);

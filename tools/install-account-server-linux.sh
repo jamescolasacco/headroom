@@ -10,7 +10,8 @@
 # PUBLIC_URL, when --url is given): put your Resend API key and Cloudflare Turnstile keys there, then
 # `sudo systemctl restart headroom-accounts`.
 # Accounts from the command line (as the service user): sudo headroom-accounts list-users | add-user <email> |
-# disable-user <email> | enable-user <email> | reset-2fa <email> | reset-password <email> | delete-user <email>
+# set-username <email> <name> | disable-user <email> | enable-user <email> | reset-2fa <email> | reset-password <email> |
+# delete-user <email>
 #
 # Needs Node.js 20 or later and systemd. Data: /var/lib/headroom-accounts (back it up: secret.key derives every
 # computer's keys). Logs: journalctl -u headroom-accounts

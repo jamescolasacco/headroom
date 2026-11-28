@@ -4,7 +4,8 @@
 //
 // The status is polled every 2 s, but a section is only redrawn when what it shows has changed, and focus,
 // scroll position and unsent choices survive a redraw; times and the code countdown update in place.
-import { h, svg, announce, field, nextId, plural, trackWindowFront } from './ui/dom.js';
+import { h, svg, announce, field, nextId, plural, trackWindowFront, trackInput, confirmAction } from './ui/dom.js';
+import { avatar, personLabel } from './ui/people.js';
 import { QrCode } from './qr.js';
 import { bridge } from './platform.js';
 import { lightOf } from './ui/light.js';
@@ -13,6 +14,7 @@ import { UpdateCorner } from './ui/updates.js';
 
 const native = bridge;   // present when hosted by Headroom Server's own window
 if (native) trackWindowFront();
+trackInput();
 const postNative = msg => native?.post(msg);
 const mac = () => st?.host?.os === 'macos';
 const thisPc = () => (mac() ? 'this Mac' : 'this PC');
@@ -24,7 +26,6 @@ const ICON = {
   account: '<circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/>',
   settings: '<path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M1 14h6M9 8h6M17 16h6"/>',
   warn: '<path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0ZM12 9v4M12 17h.01"/>',
-  shield: '<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z"/><path d="M12 8v4M12 16h.01"/>',
 };
 
 const SECTIONS = [['home', 'Home'], ['connect', 'Let someone connect'], ['account', 'Account'], ['settings', 'Settings']];
@@ -75,7 +76,7 @@ async function refresh({ force = false } = {}) {
   const key = viewKey();
   if (force || wasOffline || key !== shownKey) render(key);
   else updateLiveText();
-  postNative({ cmd: 'status', viewers: st.sessions.length, names: st.sessions.map(s => s.device) });
+  postNative({ cmd: 'status', viewers: st.sessions.length, names: st.sessions.map(who) });
 }
 
 /** JSON with every object's keys in order: the host may list them differently each time, and that's no change. */
@@ -85,13 +86,13 @@ const stable = v => JSON.stringify(v, (_, x) => (x && typeof x === 'object' && !
 /** What the current section is drawn from. Times and countdowns aren't in it: they update in place. */
 function viewKey() {
   const s = st;
-  const sessions = s.sessions.map(x => [x.id, x.device, x.guest, x.remoteAddress, x.country, x.rights]);
-  const requests = (s.support?.requests || []).map(r => [r.id, r.name, r.address, r.country]);
+  const sessions = s.sessions.map(x => [x.id, x.device, x.label, x.person?.avatar, x.guest, x.remoteAddress, x.country, x.rights]);
+  const requests = (s.support?.requests || []).map(r => [r.id, r.name, r.label, r.person?.avatar, r.address, r.country]);
   const perms = s.permissions ? [s.permissions.screenRecording, s.permissions.accessibility] : null;
   switch (current) {
-    case 'home': return stable(['home', !!s.stopped, sessions, requests, s.account?.email, s.relay?.state, perms, s.testPattern, s.host.name, notes.request]);
+    case 'home': return stable(['home', !!s.stopped, sessions, requests, s.account?.email, s.account?.username, s.relay?.state, perms, s.testPattern, s.host.name, notes.request]);
     case 'connect': return stable(['connect', !!s.stopped, s.relay?.state, s.relay?.error, s.support?.code?.code, requests, codeError, notes.request]);
-    case 'account': return stable(['account', s.account?.email, s.account?.error, s.settings.displayName, s.host.machine, notes.account, notes.rename]);
+    case 'account': return stable(['account', s.account?.email, s.account?.username, s.account?.avatar, s.account?.error, s.settings.displayName, s.host.machine, notes.account, notes.rename]);
     default: return stable(['settings', s.settings, perms, loginItem, s.dataDir, s.logDir, s.host.version, update && [update.phase, update.version, update.message]]);
   }
 }
@@ -99,11 +100,11 @@ function viewKey() {
 /** Announces arrivals and departures (the menu-bar app shows the prompt; this is for screen readers here). */
 function tellAboutChanges() {
   const reqs = st.support?.requests || [];
-  for (const r of reqs) if (!knownRequests?.has(r.id)) announce(`${r.name} wants to connect to ${thisPc()}. Go to Home to answer.`);
+  for (const r of reqs) if (!knownRequests?.has(r.id)) announce(`${who(r)} wants to connect to ${thisPc()}. Go to Home to answer.`);
   knownRequests = new Set(reqs.map(r => r.id));
   const ids = new Set(st.sessions.map(s => s.id));
   if (knownSessions) {
-    for (const s of st.sessions) if (!knownSessions.has(s.id)) announce(`${s.device || 'Someone'} connected.`);
+    for (const s of st.sessions) if (!knownSessions.has(s.id)) announce(`${who(s)} joined.`);
     for (const id of knownSessions) if (!ids.has(id)) announce('A session ended.');
   }
   knownSessions = ids;
@@ -198,6 +199,12 @@ const countryName = code => {
 };
 const where = x => [x.country ? `${countryName(x.country)} (approximate)` : '', (x.address || x.remoteAddress || '').replace(' (via relay)', '')].filter(Boolean).join(' · ');
 const prettyCode = c => String(c || '').replace(/(\d{3})(?=\d)/g, '$1 ');
+/** How someone connected or asking is named: "robin (robin@example.com)", "Alex (Guest)" (older engines: the name). */
+const who = x => x.label || personLabel(x.person) || (x.guest ? `${x.device || x.name || 'Someone'} (Guest)` : x.device || x.name || 'Someone');
+/** In a big title: a signed-in person's username alone (their email is in the row below), a guest's "Alex (Guest)". */
+const shortWho = x => (x.person?.verified && x.person.name ? x.person.name : who(x));
+/** Their picture: a signed-in person's glow, a guest's plain circle. */
+const pictureOf = (x, size) => avatar(x.person || { name: x.device || x.name, verified: !x.guest }, size);
 const site = () => (st?.relay?.site || '').replace(/^https?:\/\//, '');
 /** Like replaceChildren, but skips empty entries (replaceChildren would print "null"). */
 const put = (el, ...kids) => { el.replaceChildren(...kids.flat().filter(k => k != null && k !== false)); return el; };
@@ -214,8 +221,8 @@ function showNote(section, n, ms = 8000) {
   noteTimers[section] = setTimeout(() => { delete notes[section]; refresh(); }, ms);
 }
 
-function copyBtn(text, label = 'Copy', key) {
-  const b = h('button', { class: 'sm copy', type: 'button', 'data-key': key || null }, label);
+function copyBtn(text, label = 'Copy', key, primary = false) {
+  const b = h('button', { class: `copy${primary ? ' primary' : ''}`, type: 'button', 'data-key': key || null }, label);
   b.onclick = async () => {
     try { await navigator.clipboard.writeText(text); } catch { postNative({ cmd: 'copy', text }); }
     b.textContent = 'Copied';
@@ -236,34 +243,14 @@ function toggle(checked, onChange, { label, labelledby, describedby, key } = {})
   return h('label', { class: 'switch' }, input, h('span', { 'aria-hidden': 'true' }));
 }
 
+/** A setting's row: the whole row is the switch's label, so a click anywhere on it flips the switch. */
 function switchRow(title, sub, checked, onChange, key) {
-  const t = h('div', { class: 't', id: nextId('sw') }, title);
-  const s = sub ? h('div', { class: 's', id: nextId('sw') }, sub) : null;
-  return h('div', { class: 'switch-row' }, h('div', { class: 'main' }, t, s),
-    toggle(checked, onChange, { labelledby: t.id, describedby: s?.id, key: key || `sw:${title}` }));
-}
-
-/** A button that asks in place: the first press arms it (and says what will happen), the second within 5 s acts. */
-function armedButton(label, question, run, key) {
-  let armed = 0;
-  const b = h('button', { type: 'button', 'data-key': key || null }, label);
-  b.onclick = async () => {
-    if (!armed) {
-      b.textContent = question;
-      announce(`${question} Press again to confirm.`);
-      armed = setTimeout(() => {
-        armed = 0;
-        b.textContent = label;
-        if (document.activeElement === b) announce('Not confirmed, so nothing changed.');
-      }, 5000);
-      return;
-    }
-    clearTimeout(armed);
-    armed = 0;
-    b.setAttribute('aria-disabled', 'true');
-    try { await run(); } finally { b.removeAttribute('aria-disabled'); b.textContent = label; }
-  };
-  return b;
+  const input = h('input', { type: 'checkbox', role: 'switch', 'data-key': key || `sw:${title}` });
+  input.checked = !!checked;
+  input.onchange = () => onChange(input.checked);
+  return h('label', { class: 'switch-row' },
+    h('div', { class: 'main' }, h('div', { class: 't' }, title), sub ? h('div', { class: 's' }, sub) : null),
+    h('span', { class: 'switch' }, input, h('span', { 'aria-hidden': 'true' })));
 }
 
 function checkbox(label, checked, onChange, key) {
@@ -300,18 +287,20 @@ function requestsCard() {
       pendingFocus = 'heading'; // the card goes away: carry on from the top of the page
       post(`/support/requests/${r.id}`, { accept, viewOnly, files: ch.files, clipboard: ch.clipboard })
         .then(() => {
-          const text = accept ? `${r.name} can now ${viewOnly ? 'watch' : 'see and control'} ${thisPc()}.` : `Declined “${r.name}”. That code no longer works.`;
+          const text = accept ? `${who(r)} can now ${viewOnly ? 'watch' : 'see and control'} ${thisPc()}.` : `Declined ${who(r)}. That code no longer works.`;
           showNote('request', { ok: true, text });
         })
         .catch(() => showNote('request', { ok: false, text: 'That request is no longer waiting.' }))
         .then(() => refresh({ force: true }));
     };
     const btn = (label, cls, accept, viewOnly) => h('button', { class: cls, type: 'button', 'data-key': `req:${r.id}:${label}`, 'aria-describedby': titleId, onclick: () => answer(accept, viewOnly) }, label);
+    const verified = !!r.person?.verified;
     return h('div', { class: 'card request', role: 'group', 'aria-labelledby': titleId },
-      h('div', { class: 'request-head' }, svg(ICON.shield, 22),
+      h('div', { class: 'request-head' }, pictureOf(r, 40),
         h('div', {},
-          h('h3', { id: titleId }, `“${r.name}” wants to connect to ${thisPc()}`),
-          h('p', { class: 'small' }, 'They typed that name; it isn\'t verified', where(r) ? ` · from ${where(r)}` : '', ' · asked ', agoEl(r.created)))),
+          h('h3', { id: titleId }, `${who(r)} wants to connect to ${thisPc()}`),
+          h('p', { class: 'small' }, verified ? 'Signed in to Headroom: that username and email are theirs' : 'They typed that name; it isn\'t verified',
+            where(r) ? ` · from ${where(r)}` : '', ' · asked ', agoEl(r.created)))),
       h('p', { class: 'request-warning' }, 'Only accept if you know this person and asked for their help. Scammers call pretending to be support and ask for codes.'),
       h('div', { class: 'row checks' },
         checkbox('Let them transfer files', ch.files, v => { ch.files = v; }, `req:${r.id}:files`),
@@ -328,18 +317,20 @@ function sessionRow(s) {
   const set = patch => post(`/sessions/${s.id}/rights`, patch).then(() => refresh({ force: true })).catch(() => { });
   // One label per switch: the visible word is a label for it, and its name says whose it is.
   const mini = (label, value, k) => {
-    const sw = toggle(value, v => set({ [k]: v }), { label: `${label} for ${s.device || 'this guest'}`, key: `sess:${s.id}:${k}` });
+    const sw = toggle(value, v => set({ [k]: v }), { label: `${label} for ${who(s)}`, key: `sess:${s.id}:${k}` });
     const input = sw.querySelector('input');
     input.id = nextId('mini');
     return h('div', { class: 'mini-switch' }, h('label', { class: 'small', for: input.id }, label), sw);
   };
-  return h('li', { class: 'li' },
+  const from = [s.person?.browser, where(s)].filter(Boolean).join(' · ');
+  return h('li', { class: 'li person-row' },
+    pictureOf(s, 36),
     h('div', { class: 'main' },
-      h('div', { class: 't' }, s.device || 'Someone', h('span', { class: `badge ${s.guest ? 'warn' : 'ok'}`, style: { marginLeft: '8px' } }, s.guest ? 'Guest (code)' : 'Your account')),
-      h('div', { class: 's' }, where(s) ? `${where(s)} · connected ` : 'Connected ', agoEl(s.connectedAt)),
+      h('div', { class: 't' }, who(s), h('span', { class: `badge ${s.guest ? 'warn' : 'ok'}`, style: { marginLeft: '8px' } }, s.guest ? 'Guest (code)' : 'Your account')),
+      h('div', { class: 's' }, from ? `${from} · connected ` : 'Connected ', agoEl(s.connectedAt)),
       s.guest ? h('div', { class: 'row checks' }, mini('Control', r.input, 'input'), mini('Files', r.files, 'files'), mini('Clipboard', r.clipboard, 'clipboard')) : null),
     h('button', {
-      class: 'sm danger', type: 'button', 'data-key': `sess:${s.id}:stop`, 'aria-label': `Stop ${s.device || 'this session'}`,
+      class: 'sm danger', type: 'button', 'data-key': `sess:${s.id}:stop`, 'aria-label': `Stop ${who(s)}'s session`,
       onclick: () => { pendingFocus = 'heading'; post(`/sessions/${s.id}/disconnect`).then(() => refresh({ force: true })); },
     }, 'Stop'));
 }
@@ -355,7 +346,7 @@ function viewHome() {
   const state = stopped ? 'stopped' : n || waiting ? 'live' : missing ? 'warn' : 'ready';
   const title = stopped ? 'Headroom Server is stopped'
     : waiting ? plural(waiting, '1 person is waiting for your answer', `${waiting} people are waiting for your answer`)
-      : n ? plural(n, `${st.sessions[0].device || 'Someone'} is connected`, `${n} people are connected`)
+      : n ? plural(n, `${shortWho(st.sessions[0])} is connected`, `${n} people are connected`)
         : missing ? 'Needs permission before anyone can connect' : 'Nobody is connected';
   // This computer's screen, as your devices see it: lit in its own light; warm while a person is here.
   const glyph = state === 'live' ? I.user : state === 'warn' ? ICON.warn : mac() ? I.apple : I.windows;
@@ -363,11 +354,13 @@ function viewHome() {
   const hero = h('div', { class: 'me-block' },
     h('div', { class: `face me${face}`, 'aria-hidden': 'true' }, svg(glyph, 34)),
     h('div', { class: 'me-text' }, h('p', { class: 'title' }, title),
+    // What is (status), then what you can do about it (buttons): a button among the badges read as one more badge.
     h('div', { class: 'row me-badges' },
-      st.account ? h('span', { class: 'badge ok' }, `Signed in as ${st.account.email}`) : h('span', { class: 'badge' }, 'Not signed in'),
+      st.account ? h('span', { class: 'badge ok' }, `Signed in as ${ownerLabel()}`) : h('span', { class: 'badge' }, 'Not signed in'),
       stopped ? h('span', { class: 'badge' }, 'Stopped')
         : relay.state === 'online' ? h('span', { class: 'badge ok' }, 'Online') : h('span', { class: 'badge' }, relay.state === 'retrying' ? 'Offline: retrying' : 'Connecting…'),
-      st.testPattern ? h('span', { class: 'badge' }, 'Test pattern') : null,
+      st.testPattern ? h('span', { class: 'badge' }, 'Test pattern') : null),
+    h('div', { class: 'row me-actions' },
       n > 1 ? h('button', {
         class: 'sm danger', type: 'button', 'data-key': 'home:stop-all',
         onclick: () => { pendingFocus = 'heading'; post('/sessions/disconnect-all').then(() => refresh({ force: true })); },
@@ -402,14 +395,20 @@ function setServer(running, focus) {
     .finally(() => refresh({ force: true }));
 }
 
-/** With someone connected, Stop server asks in place first: their session would end. */
+/** With someone connected, Stop server asks first, in a dialog: their session would end. */
 function stopServerButton(n) {
   const stop = () => setServer(false, 'home:start-server');
-  const b = n ? armedButton('Stop server', plural(n, 'Stop, and end the session?', `Stop, and end ${n} sessions?`), stop, 'home:stop-server')
-    : h('button', { type: 'button', 'data-key': 'home:stop-server', onclick: stop }, 'Stop server');
-  b.className = 'sm';
-  return b;
+  return h('button', {
+    class: 'sm', type: 'button', 'data-key': 'home:stop-server',
+    onclick: () => (n ? confirmAction({
+      title: plural(n, 'Stop Headroom Server and end the session?', `Stop Headroom Server and end ${n} sessions?`),
+      message: 'Nobody can connect until you start it again.', confirm: 'Stop server', run: stop,
+    }) : stop()),
+  }, 'Stop server');
 }
+
+/** This computer's account: "robin (robin@example.com)" (its email alone with an account server older than usernames). */
+const ownerLabel = () => (st.account?.username ? `${st.account.username} (${st.account.email})` : st.account?.email || '');
 
 function startServerButton(key = 'home:start-server') {
   return h('button', { class: 'sm primary', type: 'button', 'data-key': key, onclick: () => setServer(true, 'home:stop-server') }, 'Start server');
@@ -447,45 +446,48 @@ function updateRow() {
 
 // ------------------------------------------------------------------ Let someone connect
 
+/**
+ * The code's own screen is there before the code: dark glass with ••• ••• ••• and Create a code inside it, the warning
+ * under it (read before you share). Creating one lights it up in place, in this computer's light: the code, how long it
+ * works, Copy code where Create a code was (nothing moves under the pointer), Copy link, Stop sharing, and the QR.
+ */
 function viewConnect() {
   const relay = st.relay || {}, c = st.support?.code;
-  const online = relay.state === 'online';
-  const card = h('div', { class: 'card share' });
+  const online = relay.state === 'online' && !st.stopped;
   const left = c ? Math.max(0, Math.round((new Date(c.expiresAt) - Date.now()) / 1000)) : 0;
-  if (!c || !left) {
-    put(card,
-      h('div', { class: 'row' }, h('button', {
-        class: 'primary', type: 'button', 'data-key': 'connect:create', 'aria-disabled': online ? null : 'true', onclick: async e => {
-          if (!online || e.currentTarget.getAttribute('aria-disabled') === 'true') return;
-          e.currentTarget.setAttribute('aria-disabled', 'true');
-          codeError = '';
-          try { await post('/support/code'); announce('Code created.'); pendingFocus = 'connect:copy-code'; } catch (ex) { codeError = ex.message; announce(ex.message); }
-          refresh({ force: true });
-        },
-      }, 'Create a code')),
-      st.stopped ? h('div', { class: 'row' }, h('p', { class: 'small muted', role: 'status' }, 'Headroom Server is stopped, so nobody can connect with a code.'),
-        startServerButton('connect:start-server'))
-        : !online ? h('p', { class: 'small muted', role: 'status' }, `Connecting to Headroom…${relay.error ? ` (${relay.error})` : ''}`) : null,
-      codeError ? h('p', { class: 'msg err', role: 'alert' }, codeError) : null);
-  } else {
-    put(card,
-      h('div', { class: 'share-grid' },
-        h('div', {},
-          h('div', { class: 'code-screen' },
-            h('p', { class: 'code-label', id: 'code-label' }, 'Your code'),
-            h('p', { class: 'code-big' }, prettyCode(c.code)),
-            h('p', { class: 'code-exp' }, 'For one person. Expires in ', h('span', { 'data-expires': c.expiresAt }))),
-          h('p', { class: 'callout' }, 'Only give this code to someone you know. Nobody from Headroom will ever ask you for it.'),
-          h('div', { class: 'row' }, copyBtn(c.code, 'Copy code', 'connect:copy-code'), copyBtn(c.link, 'Copy link', 'connect:copy-link'),
-            h('button', {
-              class: 'sm', type: 'button', 'data-key': 'connect:stop',
-              onclick: () => api('/support/code', { method: 'DELETE' }).then(() => { announce('Stopped sharing. That code no longer works.'); pendingFocus = 'connect:create'; refresh({ force: true }); }),
-            }, 'Stop sharing')),
-          h('p', { class: 'small' }, `They enter it at ${site()}, or open the link: `, h('span', { class: 'mono link-text' }, c.link))),
-        h('figure', { class: 'share-qr' }, qrBox(c.link, 132))));
-  }
+  const live = !!c && left > 0;
+  const create = h('button', {
+    class: 'primary', type: 'button', 'data-key': 'connect:create', 'aria-disabled': online ? null : 'true', onclick: async e => {
+      if (!online || e.currentTarget.getAttribute('aria-disabled') === 'true') return;
+      e.currentTarget.setAttribute('aria-disabled', 'true');
+      codeError = '';
+      try { await post('/support/code'); announce('Code created.'); pendingFocus = 'connect:copy-code'; } catch (ex) { codeError = ex.message; announce(ex.message); }
+      refresh({ force: true });
+    },
+  }, 'Create a code');
+  const stop = h('button', {
+    type: 'button', 'data-key': 'connect:stop',
+    onclick: () => api('/support/code', { method: 'DELETE' }).then(() => { announce('Stopped sharing. That code no longer works.'); pendingFocus = 'connect:create'; refresh({ force: true }); }),
+  }, 'Stop sharing');
+  const screen = h('div', { class: `code-screen share-screen${live ? '' : ' unlit'}` },
+    h('div', { class: 'screen-grid' },
+      h('div', { class: 'screen-text' },
+        h('p', { class: 'code-label', id: 'code-label' }, 'Your code'),
+        live ? h('p', { class: 'code-big' }, prettyCode(c.code))
+          : h('p', { class: 'code-big' }, h('span', { 'aria-hidden': 'true' }, '••• ••• •••'), h('span', { class: 'sr-only' }, 'None yet')),
+        h('p', { class: 'code-exp' }, ...(live ? ['For one person. Expires in ', h('span', { 'data-expires': c.expiresAt })] : ['For one person. Works for 10 minutes.'])),
+        h('div', { class: 'screen-actions' }, ...(live
+          ? [copyBtn(c.code, 'Copy code', 'connect:copy-code', true), copyBtn(c.link, 'Copy link', 'connect:copy-link'), stop]
+          : [create]))),
+      live ? h('figure', { class: 'share-qr' }, qrBox(c.link, 136)) : h('div', { class: 'qr-slot', 'aria-hidden': 'true' })));
   return h('section', {}, h('h2', { tabindex: '-1' }, 'Let someone connect'),
-    note('request'), requestsCard(), card);
+    note('request'), requestsCard(), screen,
+    !live && st.stopped ? h('div', { class: 'row' }, h('p', { class: 'small muted', role: 'status' }, 'Headroom Server is stopped, so nobody can connect with a code.'),
+      startServerButton('connect:start-server'))
+      : !live && !online ? h('p', { class: 'small muted', role: 'status' }, `Connecting to Headroom…${relay.error ? ` (${relay.error})` : ''}`) : null,
+    codeError ? h('p', { class: 'msg err', role: 'alert' }, codeError) : null,
+    h('p', { class: 'callout' }, 'Only give a code to someone you know. Nobody from Headroom will ever ask you for one.'),
+    live ? h('p', { class: 'where-line' }, `They enter it at ${site()}, or open the link: `, h('span', { class: 'mono link-text' }, c.link)) : null);
 }
 
 // ------------------------------------------------------------------ Account
@@ -499,10 +501,12 @@ const ACCOUNT_ERRORS = {
 function viewAccount() {
   const a = st.account;
   if (a) {
-    const name = h('input', { type: 'text', name: 'displayName', value: st.settings.displayName || '', placeholder: st.host.machine, class: 'grow', maxlength: '64', autocomplete: 'off', 'data-key': 'account:name' });
+    const name = h('input', { type: 'text', name: 'displayName', value: st.settings.displayName || '', placeholder: st.host.machine, maxlength: '64', autocomplete: 'off', 'data-key': 'account:name' });
     const nameF = field(`${ThisPc()}'s name`, name);
     const save = h('button', { type: 'submit', 'data-key': 'account:save' }, 'Save name');
-    const form = h('form', { class: 'name-form' }, ...nameF.nodes, h('div', { class: 'row' }, save), note('rename'));
+    // The box is as wide as a computer's name, with its button beside it (not under a box twice that size).
+    const [nameLabel, , nameHint, nameErr] = nameF.nodes;
+    const form = h('form', { class: 'name-form' }, nameLabel, h('div', { class: 'name-row' }, name, save), nameHint, nameErr, note('rename'));
     form.onsubmit = async e => {
       e.preventDefault();
       try { await post('/settings', { displayName: name.value }); notes.rename = { ok: true, text: 'Saved.' }; announce('Saved.'); }
@@ -512,15 +516,22 @@ function viewAccount() {
     };
     return h('section', {}, h('h2', { tabindex: '-1' }, 'Account'),
       h('div', { class: 'card' }, h('dl', { class: 'kv' },
-        h('dt', { class: 'k' }, 'Signed in as'), h('dd', {}, a.email),
+        h('dt', { class: 'k' }, 'Signed in as'),
+        h('dd', { class: 'signed-in-as' }, a.username ? avatar({ name: a.username, email: a.email, avatar: a.avatar, verified: true }, 28) : null, ownerLabel()),
         h('dt', { class: 'k' }, 'Last check-in'), h('dd', {}, a.error ? h('span', {}, h('span', { class: 'badge bad' }, 'Problem'), ` ${a.error}`) : agoEl(a.lastSync))),
         h('div', { class: 'row', style: { marginTop: '12px' } },
-          armedButton('Sign out', `Sign ${thisPc()} out of ${a.email}?`, async () => {
-            await post('/account/leave').catch(() => { });
-            notes.account = { ok: true, text: `Signed out. ${ThisPc()} left your devices; codes still work.` };
-            announce(notes.account.text);
-            refresh({ force: true });
-          }, 'account:signout')), note('account')),
+          h('button', {
+            type: 'button', 'data-key': 'account:signout',
+            onclick: () => confirmAction({
+              title: `Sign ${thisPc()} out of ${ownerLabel()}?`, message: `${ThisPc()} leaves your devices. Codes still work.`, confirm: 'Sign out',
+              run: () => post('/account/leave').catch(() => { }),
+            }).then(ok => {
+              if (!ok) return;
+              notes.account = { ok: true, text: `Signed out. ${ThisPc()} left your devices; codes still work.` };
+              announce(notes.account.text);
+              refresh({ force: true });
+            }),
+          }, 'Sign out')), note('account')),
       h('div', { class: 'card' }, form));
   }
   const email = h('input', { type: 'email', class: 'grow', autocomplete: 'username', autocapitalize: 'off', spellcheck: 'false', name: 'email', 'data-key': 'account:email' });
@@ -590,7 +601,8 @@ function viewSettings() {
     return s;
   };
   const openBtn = (label, path, what) => native ? h('button', { class: 'sm', type: 'button', 'aria-label': `Open the ${what} folder`, onclick: () => postNative({ cmd: 'openFolder', path }) }, label) : null;
-  return h('section', {}, h('h2', { tabindex: '-1' }, 'Settings'),
+  // Rows no wider than a label and its switch need: each switch stays next to what it's for.
+  return h('section', { class: 'settings' }, h('h2', { tabindex: '-1' }, 'Settings'),
     h('div', { class: 'card' }, h('h3', {}, 'General'),
       loginItem !== null ? switchRow('Start at login', null, loginItem, x => { loginItem = x; postNative({ cmd: 'loginItem', enabled: x }); }, 'set:login') : null,
       switchRow('Notify when someone connects', null, st.settings.notifyOnConnect !== false, x => saveSettings({ notifyOnConnect: x }), 'set:notify'),

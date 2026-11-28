@@ -1,6 +1,6 @@
 # Headroom accounts
 
-An account is an email and a password. It owns **devices**: every computer that has signed in with Headroom
+An account is an email, a password and a **username**. It owns **devices**: every computer that has signed in with Headroom
 Server, listed even while it's off ("last seen"). Sign in at the Headroom website or in Headroom Viewer and you see
 all of them and connect without anyone accepting. Each device is named after its computer; rename it in Headroom
 Server (Account → this computer's name).
@@ -18,12 +18,43 @@ The account server (`account-server/server.mjs`, Node.js 20+, no dependencies) i
   emailed to you with where it came from; every computer that signs in is too.
 - **Forgot password?** Email + human check → a 6-digit code by email → new password. The answer is the same
   whether or not the email has an account. Resetting signs out your browsers and phones (not your computers).
-- **Account page** (tap your email): *Where you're signed in* (each browser or phone, labelled like "Safari on
-  iPhone", with Sign out), your devices (Remove), change password (signs out your other browsers), two-factor
-  sign-in, change email (code to the new address, notice to the old one), delete account, sign out.
+- **Account page** (tap your picture and username): your devices (Remove), *Where you're signed in* (each browser or
+  phone, labelled like "Safari on iPhone", with Sign out), username, change password (signs out your other browsers),
+  two-factor sign-in, change email (code to the new address, notice to the old one), delete account, sign out.
+  Removing, signing out and deleting ask first in their own dialog.
 
 Codes are 6 random digits, work for 15 minutes, and allow 5 tries; sending is limited per address and per
 recipient so nobody can be flooded with emails.
+
+## Usernames
+
+A username tells people apart in sessions: everyone signed in is shown as **"username (email)"**, with a picture drawn
+from their account (a "glow": never uploaded, never red), on the computer they reach, in its notifications and Stop bar,
+on the Accept prompt when they enter someone's code, and in the "joined / left" messages everyone in a session sees. A
+guest without an account is the name they typed, **"Name (Guest)"**; a typed name can't contain @ or brackets.
+
+- **Rules:** 3–20 characters: a–z, 0–9, and single `_` or `.` between them; it starts with a letter (so it never looks
+  like a code) and has one form, lowercase. Look-alikes count as taken: 0 = o, 1 = i = l, rn = m, vv = w, cl = d, and
+  `_` and `.` don't count, so if `robin` exists, `rob_in` and `r0bin` are refused. Reserved:
+  system names (admin, root, guest, everyone…), anything containing a word people impersonate in support scams
+  (headroom, support, admin, official, staff, security, helpdesk, moderator, microsoft, apple, windows, google, amazon,
+  paypal, bank), and a short list of slurs.
+- **Choosing:** a new account gets one from its email right away (robin@example.com: `robin`; `user` and 4 digits when
+  nothing of the email fits), and the step after the emailed code lets you pick your own. Accounts made before
+  usernames get one the same way when the server starts (the database is copied to `db.backup-<time>.json` first;
+  nothing else in it changes, and it stays version 2).
+- **Changing:** Account → Username, with your password, at most once every 30 days (a name the server picked can be
+  replaced at once). Your old name stays yours for 30 days: nobody else can take it, and you can go back to it. You
+  get an email when it changes. A deleted account's name is held for 30 days too.
+- **Probing:** a name is checked only when it's saved, only signed in, 20 tries an hour per account and per network
+  address. Taken, held and reserved names all get the same "That username isn't available." There is no lookup by
+  username anywhere.
+- **Operators:** `headroom-accounts set-username <email> <name>` renames anyone (an offensive or misleading name);
+  `list-users` shows usernames.
+- **Signed in, with a code:** the website asks the account server for a one-time ticket (`POST /api/account/ticket`,
+  two minutes) and connects to `/c/<slot>/ws?ticket=…`. The relay redeems it, takes it out of the address, and tells
+  the computer who it is in the tunnel's `open` message (`"user": {name, email, avatar}`): the computer learns it from
+  the relay, never from the browser. The code box says who you'll appear as.
 
 ## Running an account server
 
@@ -53,6 +84,7 @@ Moderation is from the command line (there is no admin page):
 ```bash
 sudo headroom-accounts list-users
 sudo headroom-accounts add-user <email>         # asks for the password; already verified
+sudo headroom-accounts set-username <email> <name>   # rename someone (an offensive or misleading username)
 sudo headroom-accounts disable-user <email>     # can't sign in, its computers can't be reached; enable-user undoes
 sudo headroom-accounts reset-2fa <email>
 sudo headroom-accounts reset-password <email>
@@ -62,8 +94,8 @@ sudo headroom-accounts delete-user <email>
 
 Elsewhere: `node account-server/server.mjs` (environment variables as above, plus `PORT`, `BIND`, `DATA_DIR`,
 `TRUST_PROXY=1` behind a proxy, `TLS_CERT`/`TLS_KEY`), the Docker image (`account-server/Dockerfile`), or
-`tools/install-account-server-macos.sh` on a Mac. A database from before email accounts (usernames) is set aside
-as `db.v1-<time>.json` and the server starts fresh.
+`tools/install-account-server-macos.sh` on a Mac. A database from before email accounts (version 1, whose accounts
+had a username instead of an email) is set aside as `db.v1-<time>.json` and the server starts fresh.
 
 ## Security controls
 
@@ -117,7 +149,7 @@ JSON bodies; `Authorization: Bearer <token>` where noted. Errors: `{"error": cod
 | GET | `/api/info` | — | `{service: "headroom-account-server", name, version, signup, relay, turnstile: <site key>\|null, email}` |
 | POST | `/api/account/signup` | — | `{email, password, turnstile}` → `{ok}`; emails a code |
 | POST | `/api/account/verify` | — | `{email, code, password, deviceName, platform}` → as login |
-| POST | `/api/account/login` | — | `{email, password, totp?, deviceName, platform, kind: "viewer"\|"computer"}` → `{token, device, account: {id, email, totpEnabled}, passwordWeak}` |
+| POST | `/api/account/login` | — | `{email, password, totp?, deviceName, platform, kind: "viewer"\|"computer"}` → `{token, device, account, passwordWeak}`; `account` is `{id, email, username, avatar, usernameAuto, usernameChangeAfter, usernameNeedsPassword, totpEnabled}` |
 | POST | `/api/account/forgot` | — | `{email, turnstile}` → `{ok}`; emails a code if there's an account |
 | POST | `/api/account/reset` | — | `{email, code, password}` |
 | POST | `/api/account/logout` | any | ends this sign-in (or signs a computer out) |
@@ -128,9 +160,11 @@ JSON bodies; `Authorization: Bearer <token>` where noted. Errors: `{"error": cod
 | POST | `/api/account/password` | viewer | `{current, password}` → `{ok, signedOut}` |
 | POST | `/api/account/email` | viewer | `{password, email}` → code to the new address; `/api/account/email/verify {code}` → `{email}` |
 | POST | `/api/account/delete` | viewer | `{password}` |
+| POST | `/api/account/username` | viewer | `{username, password?}` → `{ok, account}`; errors `bad-username`, `unavailable`, `too-soon` (`retryAt`), `bad-credentials`, `rate-limited` |
+| POST | `/api/account/ticket` | viewer | → `{ticket}`: one use, two minutes, for `/c/<slot>/ws?ticket=` |
 | POST | `/api/account/totp/setup` | viewer | → `{secret, uri}`; `/totp/enable {code}`; `/totp/disable {password}` |
-| POST | `/api/computer/heartbeat` | computer | `{hostId, name, os, osVersion, version, urls, spki, fingerprint}` → `{computerId, account: {id, email}, devices: [{id, name, tokenHash, viewOnly}], interval}` |
+| POST | `/api/computer/heartbeat` | computer | `{hostId, name, os, osVersion, version, urls, spki, fingerprint}` → `{computerId, account: {id, name, email, avatar}, devices: [{id, name, tokenHash, viewOnly}], interval}` (`name` is the owner's username) |
 
 The relay's endpoints are in [RELAY.md](RELAY.md). On a Headroom host, the window uses the loopback-only admin
 API: `POST /api/admin/account/join {email, password, totp?}`, `/account/leave`, `/account/sync`, and
-`account: {email, lastSync, error?, signIns}` in `GET /api/admin/status`.
+`account: {email, username, avatar, lastSync, error?, signIns}` in `GET /api/admin/status`.

@@ -161,6 +161,10 @@ p { text-wrap: pretty; }
 }
 :focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
 :focus:not(:focus-visible) { outline: none; }
+/* Focus the page moves by itself after a tap or click (a dialog closing, back from a session) gets no ring: rings are
+   for keys (ui/dom.js trackInput). Fields keep theirs, and a dialog never draws one around itself. */
+html[data-input="pointer"] :focus-visible:not(input, textarea, select) { outline: none; }
+dialog:focus { outline: none; }
 a { color: var(--ink); text-underline-offset: 3px; text-decoration-color: var(--rim-strong); }
 /* Every :hover rule goes inside @media (hover: hover) and (pointer: fine) (a tap would leave it stuck on a touch
    screen) and behind :where(html:not([data-bg])): in Headroom Viewer's and Server's windows, data-bg marks the window
@@ -274,12 +278,21 @@ label.field { display: block; margin: var(--s4) 0 6px; font-size: var(--t-label)
 }
 .home-head { display: flex; align-items: center; justify-content: space-between; gap: var(--s3); margin: 0 0 clamp(36px, 7vh, 72px); min-height: 44px; }
 .account-chip {
-  min-height: 38px; max-width: 60%; padding: 0 14px 0 12px; border-radius: 999px; font-size: var(--t-label); color: var(--ink-2);
-  border-color: var(--rim); overflow: hidden; text-overflow: ellipsis;
+  min-height: 38px; max-width: 100%; padding: 0 14px 0 12px; border-radius: 999px; font-size: var(--t-label); color: var(--ink);
+  border-color: var(--rim); overflow: hidden;
 }
-.account-chip span { overflow: hidden; text-overflow: ellipsis; }
-.account-chip svg { width: 16px; height: 16px; }
+/* your picture, then your username: the picture sits 5px in from the rounded end */
+.account-chip.with-picture { gap: 8px; padding-inline-start: 5px; }
+.account-chip .chip-name { overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.account-chip > svg { width: 16px; height: 16px; color: var(--ink-2); }
 .account-chip .chip-note { color: var(--ink-3); flex: none; }
+
+/* a person's picture (ui/people.js): their glow and initial when signed in; a plain circle for a guest */
+.avatar { display: inline-grid; flex: none; border-radius: 50%; overflow: hidden; vertical-align: middle; }
+.avatar svg, button .avatar svg { display: block; width: 100%; height: 100%; stroke: none; fill: none; }
+.avatar.glow text { font: 650 17px var(--display); fill: #fff; paint-order: stroke; stroke: rgba(0, 0, 0, .18); stroke-width: 1.2px; }
+.avatar.plain rect { fill: var(--wash-2); }
+.avatar.plain g { fill: none; stroke: var(--ink-2); stroke-width: 1.6; stroke-linecap: round; }
 
 /* signed out: the headline and the code on the left, signing in on the right */
 .welcome { display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(300px, 400px); gap: clamp(32px, 6vw, 88px); align-items: start; }
@@ -334,7 +347,7 @@ label.field { display: block; margin: var(--s4) 0 6px; font-size: var(--t-label)
 .upd-bar { transition: stroke-dashoffset .3s linear; }
 .upd-spin { transform-origin: 12px 12px; animation: spin .9s linear infinite; }
 @media (prefers-reduced-motion: reduce) { .upd-spin { animation-duration: 1.8s; } }
-.head-end { display: flex; align-items: center; gap: var(--s2); min-width: 0; }
+.head-end { display: flex; align-items: center; gap: var(--s2); flex: 0 1 auto; min-width: 0; }
 
 /* signing in: the one panel on the page */
 .signin-card {
@@ -406,8 +419,8 @@ button.host-main:not(:disabled):not([aria-disabled="true"]):active { transform: 
 
 @media (max-width: 400px) {
   input.code-input { font-size: 22px; letter-spacing: .08em; }
-  .hero-line { font-size: 32px; }
 }
+
 /* small phones: nine digits need the whole width, so Connect goes under the code (and the name) */
 @media (max-width: 420px) {
   .code-row { flex-wrap: wrap; }
@@ -433,7 +446,15 @@ button.host-main:not(:disabled):not([aria-disabled="true"]):active { transform: 
   .empty .face.slot { max-width: 220px; }
   .list-heading { font-size: 28px; }
 }
-
+/* phones: the headline steps down and the gaps close up, so the code box and the sign-in form both fit above the
+   browser's own bar on a 6.1" phone */
+@media (max-width: 430px) {
+  .hero-line { font-size: 28px; line-height: 1.05; margin-bottom: var(--s5); }
+  .welcome { gap: var(--s5); }
+  .home-head { margin-bottom: var(--s5); }
+  .signin-card button.primary.wide { margin-top: var(--s4); }
+  .signin-card label.field { margin-top: var(--s3); }
+}
 /* ------------------------------------------------------------------ dialogs */
 /* The page draws under a phone's status bar and home indicator (viewport-fit=cover): a dialog keeps clear of them
    (--sat, --sab), so a tall one (your account) never has its title and close button under the clock. */
@@ -462,6 +483,25 @@ button.host-main:not(:disabled):not([aria-disabled="true"]):active { transform: 
 .dlg .actions { display: flex; gap: var(--s2); justify-content: flex-end; margin-top: var(--s5); flex-wrap: wrap; }
 .dlg .sub-h { font-size: var(--t-label); font-weight: 600; color: var(--ink); margin: var(--s5) 0 var(--s2); }
 .dlg .qr-mini { margin-top: var(--s2); }
+/* "Remove …?" (dom.js confirmAction): a smaller dialog over whatever is open, one red button. On a phone it rises from
+   the bottom edge, away from the row that was tapped, within reach of a thumb. */
+.dlg.confirm { width: min(420px, calc(100vw - 24px - var(--sal) - var(--sar))); }
+.dlg.confirm .body p.muted { margin: 0; }
+.dlg.confirm .actions { margin-top: var(--s5); }
+.dlg.confirm .actions button { min-width: 132px; }
+@media (max-width: 560px) {
+  .dlg.confirm {
+    inset: auto calc(8px + var(--sar)) calc(8px + var(--sab)) calc(8px + var(--sal)); margin: 0;
+    width: auto; max-width: none; border-radius: 24px;
+  }
+  .dlg.confirm .body { padding: 26px 22px 22px; }
+  .dlg.confirm .actions button { flex: 1; min-height: 50px; }
+}
+@media (max-width: 560px) and (prefers-reduced-motion: no-preference) {
+  .dlg.confirm { transform: translateY(12px); }
+  .dlg.confirm[open] { transform: none; }
+  @starting-style { .dlg.confirm[open] { transform: translateY(24px); } }
+}
 /* "Got a code?" in its dialog: the dialog itself lights up like the screen on the front page */
 .dlg:has(> form.code-dialog) { background: transparent; box-shadow: var(--float-shadow); }
 .dlg:has(> form.code-dialog) .dlg-close { background: transparent; color: rgba(238, 241, 246, .8); }
@@ -471,8 +511,25 @@ button.host-main:not(:disabled):not([aria-disabled="true"]):active { transform: 
 .mini-list { list-style: none; margin: 0; padding: 0; }
 .li-mini { display: flex; align-items: center; gap: var(--s3); padding: 11px 0; border-bottom: 1px solid var(--rule); }
 .li-mini:last-child { border-bottom: 0; }
-.li-mini .grow { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.li-mini .grow { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.li-mini > button { flex: none; } /* its words never change: nothing beside it moves */
+.li-name { display: flex; align-items: baseline; gap: 6px; }
+.li-name > svg { flex: none; align-self: center; }
+.li-name .tag { margin-left: 2px; }
 .li-mini svg { width: 16px; height: 16px; vertical-align: -3px; fill: none; stroke: currentColor; stroke-width: 1.8; }
+/* who you are, at the top of Account: your glow, username and email */
+.acct-who { display: flex; align-items: center; gap: var(--s3); margin: var(--s3) 0 var(--s1); min-width: 0; }
+.acct-names { min-width: 0; }
+.acct-names p { margin: 0; overflow-wrap: anywhere; }
+.acct-username { font: 600 var(--t-h3)/1.2 var(--display); letter-spacing: -0.01em; }
+.acct-email { color: var(--ink-2); font-size: var(--t-label); }
+/* "You'll appear as" in the code dialog (signed in), then your picture and name on a line of their own: on the lit
+   screen, so white */
+.appear-as { margin: var(--s4) 0 0; }
+.appear-as p { margin: 0; }
+.appear-as > p:first-child { color: rgba(238, 241, 246, .86); font-size: var(--t-label); font-weight: 500; margin-bottom: 8px; }
+.appear-who { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.appear-who b { color: #fff; font-weight: 600; overflow-wrap: anywhere; }
 .task-list { border-top: 1px solid var(--rule); }
 .task-row {
   width: 100%; display: grid; grid-template-columns: auto minmax(0, 1fr) 16px; align-items: center; gap: var(--s3);
@@ -505,6 +562,8 @@ button.task-row:not(:disabled):not([aria-disabled="true"]):active { transform: n
   opacity: 0; transform: translate(-50%, 8px);
   transition: opacity .18s var(--ease-out), transform .18s var(--ease-out), display .18s allow-discrete, overlay .18s allow-discrete;
 }
+/* who joined: their picture before the words */
+.toast.has-lead { display: flex; align-items: center; gap: 10px; text-align: left; padding-left: 10px; }
 .toast:popover-open {
   opacity: 1; transform: translateX(-50%);
   transition-duration: .26s; /* in a little slower than out */
@@ -642,6 +701,21 @@ button.task-row:not(:disabled):not([aria-disabled="true"]):active { transform: n
 /* the close button of a dialog or sheet (dom.js closeStrip): a strip that sticks to the top while it scrolls, with no
    height of its own, holds it in the corner; it's opaque, so what scrolls under it doesn't show through */
 .close-strip { position: sticky; top: 0; height: 0; z-index: 3; }
+/* In a dialog, scrolled: a solid bar the rows pass under (not a button floating over them), named like the dialog. */
+.dlg .close-strip { height: 64px; margin-bottom: -64px; pointer-events: none; }
+.dlg .close-strip > .icon-btn { pointer-events: auto; }
+.dlg .close-strip::before {
+  content: ""; position: absolute; inset: 0; background: var(--glass-solid); box-shadow: 0 1px 0 var(--rule);
+  opacity: 0; transition: opacity .15s var(--ease-out);
+}
+.dlg.scrolled .close-strip::before { opacity: 1; }
+.strip-title {
+  position: absolute; left: 28px; right: 64px; top: 0; height: 64px; display: flex; align-items: center;
+  font: 600 var(--t-control)/1.2 var(--display); color: var(--ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  opacity: 0; transition: opacity .15s var(--ease-out);
+}
+.dlg.scrolled .strip-title { opacity: 1; }
+.dlg:has(> form.code-dialog) .close-strip::before, .dlg:has(> form.code-dialog) .strip-title { display: none; }
 .close-strip > .icon-btn { position: absolute; width: 44px; min-height: 44px; border: 0; border-radius: 12px; color: var(--ink-2); }
 .close-strip > .icon-btn svg { width: 20px; height: 20px; }
 .dlg-close { top: 10px; right: 10px; background: var(--glass-solid); }
@@ -747,7 +821,7 @@ button.task-row:not(:disabled):not([aria-disabled="true"]):active { transform: n
 
 /* ------------------------------------------------------------------ touch: 44px targets for fingers */
 @media (pointer: coarse) {
-  .account-chip, button.small-btn, .seg button, select { min-height: 44px; }
+  .account-chip, button.small-btn, .seg button, select, .shelf-head button { min-height: 44px; }
   .row-center.links button.link, .shelf-head button.link { min-height: 44px; padding-block: 0; }
 }
 

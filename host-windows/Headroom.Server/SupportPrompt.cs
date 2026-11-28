@@ -40,8 +40,9 @@ public sealed class SupportPrompt : Form
             Font = font ?? Font,
             ForeColor = color ?? SystemColors.ControlText,
         };
-        layout.Controls.Add(Line($"“{r.Name}” wants to connect to this PC", new Padding(0, 0, 0, 8), new Font("Segoe UI Semibold", 12f)));
-        layout.Controls.Add(Line("They entered your code. The name is what they typed — it isn't verified" +
+        layout.Controls.Add(Line($"{r.Label} wants to connect to this PC", new Padding(0, 0, 0, 8), new Font("Segoe UI Semibold", 12f)));
+        layout.Controls.Add(Line((r.Verified ? "They entered your code signed in to Headroom: that username and email are theirs"
+                                             : "They entered your code. The name is what they typed — it isn't verified") +
                                  (from.Count > 0 ? $". From {string.Join(" · ", from)}." : "."), new Padding(0, 0, 0, 10)));
         layout.Controls.Add(Line("Only accept if you know this person and asked for their help. Scammers call pretending to be support and ask for codes.",
             new Padding(0, 0, 0, 10), new Font("Segoe UI Semibold", 10f), Color.FromArgb(138, 82, 0)));

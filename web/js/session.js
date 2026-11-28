@@ -17,6 +17,7 @@ import { loadPrefs, savePrefs, touchHost } from './store.js';
 import { isIPhone, isIPad, isTouchPrimary, hasWebCodecs, secure, canFullscreen, isApple, postNative, onNative } from './platform.js';
 import { toast, closeSheet, h } from './ui/dom.js';
 import { lightOf } from './ui/light.js';
+import { JoinNotices, avatar } from './ui/people.js';
 
 const $ = id => document.getElementById(id);
 
@@ -26,6 +27,7 @@ export class Session {
     this.onExit = onExit;
     this.onUnauthorized = onUnauthorized;
     this.leaveWith = leaveWith; // wraps the last step of leaving (the screen shrinks back into its tile)
+    this.joins = new JoinNotices(); // who else joins and leaves this computer
     this.light = lightOf(host.hostId || host.id); // the computer's own light (ui/light.js)
     // A guest's settings belong to the computer (its id from the code's look-up), not to the code: every code is new.
     this.prefsId = host.support && host.hostId ? host.hostId : host.id;
@@ -303,6 +305,7 @@ export class Session {
     c.addEventListener('welcome', e => {
       const w = e.detail;
       this.audioMode = null; // a new session on the computer: it says again what it sends
+      this.joins.reset();    // and who is there
       this.monitors = w.monitors || [];
       // Back after a reconnect: what changed meanwhile (control turned off while it was away) applies as it would live.
       if (this._welcomed && w.permissions) this._applyPermissions(w.permissions);
@@ -376,6 +379,11 @@ export class Session {
       toast('Windows touch input is unavailable. Pinch now uses Ctrl + wheel.');
     });
     c.addEventListener('notice', e => toast(e.detail.message, 5000));
+    // Who else is connected to this computer: who joined and who left, by name and picture (ui/people.js).
+    c.addEventListener('people', e => {
+      const changes = this.joins.update(e.detail);
+      if (changes.length) toast(changes.map(n => n.text).join('. '), 6000, changes.length === 1 ? avatar(changes[0].person, 24) : null);
+    });
     // The person at the other computer changed what this session may do (control, clipboard, files).
     c.addEventListener('permissions', e => this._applyPermissions({ ...this.permissions, ...(e.detail.permissions || {}) }));
     c.addEventListener('monitors', e => {
@@ -406,6 +414,10 @@ export class Session {
     c.addEventListener('pending', () => {
       // Our own words (the computer repeats its message every 20 s to keep the connection alive).
       this._overlay('Waiting for them to accept…', '', true, [{ label: 'Cancel', onClick: () => this.stop() }]);
+      // Signed in: the ticket went with this connection; a fresh one waits in case it has to connect again.
+      if (this.host.refreshTicket && !this.host.ticket && !this._ticketing) {
+        this._ticketing = this.host.refreshTicket().then(t => { this.host.ticket = t; }, () => { }).finally(() => { this._ticketing = null; });
+      }
     });
     c.addEventListener('fatal', e => {
       const m = e.detail;

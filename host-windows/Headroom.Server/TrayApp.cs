@@ -93,10 +93,12 @@ public sealed class TrayApp : ApplicationContext
         if (!_firstPoll && st.NotifyOnConnect)
         {
             foreach (var v in st.Viewers.Where(v => !_knownViewers.ContainsKey(v.Id)))
-                Notify(v.Guest ? $"“{v.Device}” (guest) connected" : $"{v.Device} connected",
-                    $"From {v.Address}. Click Stop in the bar at the top of the screen to end it.");
+            {
+                var from = string.Join(" · ", new[] { v.Browser, v.Address }.Where(x => !string.IsNullOrEmpty(x)));
+                Notify(Title(v.Label, " joined"), $"{(from.Length > 0 ? $"From {from}. " : "")}Click Stop in the bar at the top of the screen to end it.");
+            }
             foreach (var (_, v) in _knownViewers.Where(kv => !ids.ContainsKey(kv.Key)))
-                Notify($"{v.Device} disconnected", "The remote session ended.");
+                Notify(Title(v.Label, " left"), "The remote session ended.");
         }
         else if (_firstPoll && !st.SignedIn && _launchedInTray)
         {
@@ -112,7 +114,7 @@ public sealed class TrayApp : ApplicationContext
         var text = st.Stopped ? "Headroom Server — stopped" : n switch
         {
             0 => st.Online ? $"Headroom Server — ready ({st.HostName})" : "Headroom Server — connecting to Headroom…",
-            1 => $"Headroom — {st.Viewers[0].Device} connected",
+            1 => $"Headroom — {st.Viewers[0].Label} connected",
             _ => $"Headroom — {n} people connected",
         };
         _tray.Text = text.Length > 127 ? text[..127] : text;
@@ -128,6 +130,19 @@ public sealed class TrayApp : ApplicationContext
     }
 
     private void Notify(string title, string text) => _tray.ShowBalloonTip(5000, title, text, ToolTipIcon.None);
+
+    /// <summary>
+    /// A notification's title holds 63 characters: a long name ("username (email)") is shortened, so the end of it
+    /// ("joined", "left") still shows.
+    /// </summary>
+    private static string Title(string label, string end)
+    {
+        const int max = 63;
+        if (label.Length + end.Length <= max) return label + end;
+        int cut = max - end.Length - 1;
+        if (char.IsHighSurrogate(label[cut - 1])) cut--; // never half an emoji
+        return label[..cut] + "…" + end;
+    }
 
     // ------------------------------------------------------------------ updates
 
@@ -155,7 +170,7 @@ public sealed class TrayApp : ApplicationContext
         }
         if (_status is { Viewers.Count: > 0 } st)
         {
-            var r = MessageBox.Show($"Updating restarts Headroom Server, which ends the session with {string.Join(", ", st.Viewers.Select(v => v.Device))}. They can connect again once it's back, in a few seconds.\n\nRestart and update to {up.Version}?",
+            var r = MessageBox.Show($"Updating restarts Headroom Server, which ends the session with {string.Join(", ", st.Viewers.Select(v => v.Label))}. They can connect again once it's back, in a few seconds.\n\nRestart and update to {up.Version}?",
                 "Headroom Server", MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
             if (r != DialogResult.Yes) return;
         }
@@ -209,7 +224,7 @@ public sealed class TrayApp : ApplicationContext
         string header = st == null
             ? (EngineManager.ServiceInstalled ? "Service not running" : "Server not running")
             : st.Stopped ? "Stopped — nobody can connect"
-            : st.Viewers.Count > 0 ? string.Join(", ", st.Viewers.Select(v => v.Device)) + " connected"
+            : st.Viewers.Count > 0 ? string.Join(", ", st.Viewers.Select(v => v.Label)) + " connected"
             : st.Online ? "Ready — nobody connected" : "Connecting to Headroom…";
         if (header.Length > 80) header = header[..80] + "…";
         m.Items.Add(new ToolStripMenuItem(header) { Enabled = false });

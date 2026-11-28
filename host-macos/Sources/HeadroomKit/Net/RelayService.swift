@@ -136,7 +136,9 @@ public final class RelayService {
         case "open":
             guard let nonce = msg.str("id"), nonce.count <= 64, nonce.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" }) else { return }
             let country = msg.str("country").flatMap { $0.count <= 8 && $0.allSatisfy(\.isLetter) ? $0.uppercased() : nil }
-            openTunnel(base, nonce: nonce, clientIp: msg.str("client"), guest: msg.bool("guest"), country: country)
+            // Signed in, with a code: the relay says who they are (it redeemed their one-time ticket).
+            let person = msg.bool("guest") ? Person.signedIn(msg["user"] as? JSONObject, guest: true) : nil
+            openTunnel(base, nonce: nonce, clientIp: msg.str("client"), guest: msg.bool("guest"), country: country, person: person)
         case "slot":
             guard let id = msg.str("id") else { return }
             lock.lock(); let waiter = slotWaiters.removeValue(forKey: id); lock.unlock()
@@ -242,12 +244,12 @@ public final class RelayService {
 
     // ------------------------------------------------------------------ tunnels
 
-    private func openTunnel(_ base: URL, nonce: String, clientIp: String?, guest: Bool, country: String?) {
+    private func openTunnel(_ base: URL, nonce: String, clientIp: String?, guest: Bool, country: String?, person: Person?) {
         guard let server else { return }
         let ip = clientIp.flatMap { $0.count <= 64 ? NetInterfaces.normalize($0) : nil }
         openWebSocket(base, path: "/api/relay/tunnel/\(nonce)", headers: [], maxFrame: 1 << 24, install: { ch in
             try ch.pipeline.syncOperations.addHandler(WebSocketByteBridge())
-            try server.adoptRelayed(ch, remoteIP: ip, guest: guest, country: country)
+            try server.adoptRelayed(ch, remoteIP: ip, guest: guest, country: country, person: person)
         }) { result in
             if case .failure(let e) = result { Log.warn("relay", "couldn't open a tunnel for \(ip ?? "?"): \(Self.describe(e))") }
         }

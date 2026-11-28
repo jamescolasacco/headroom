@@ -159,6 +159,8 @@ public final class WebSocketTransport: ChannelInboundHandler {
     public let guest: Bool
     /// The viewer's country, as the relay saw it (approximate location for the Accept prompt).
     public let country: String?
+    /// Who the viewer is, when the relay vouches for them (signed in to Headroom, with a guest code).
+    public let relayPerson: Person?
     /// Serial queue the peer's callbacks run on (keeps the event loop free; preserves message order).
     public let queue: DispatchQueue
     public weak var peer: WebSocketPeer?
@@ -193,12 +195,13 @@ public final class WebSocketTransport: ChannelInboundHandler {
     private var loop: EventLoop?
 
     public init(remoteIP: String?, isTLS: Bool, relayed: Bool = false, guest: Bool = false, country: String? = nil,
-                makePeer: (WebSocketTransport) -> WebSocketPeer) {
+                person: Person? = nil, makePeer: (WebSocketTransport) -> WebSocketPeer) {
         self.remoteIP = remoteIP
         self.isTLS = isTLS
         self.relayed = relayed
         self.guest = guest
         self.country = country
+        relayPerson = person
         queue = DispatchQueue(label: "headroom.session", qos: .userInteractive)
         let p = makePeer(self)
         peer = p

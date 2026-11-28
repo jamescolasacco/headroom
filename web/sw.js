@@ -11,7 +11,7 @@ const SHELL = [
   '/js/audio/player.js', '/js/audio/worklet.js', '/js/audio/playout.js', '/js/audio/feed.js', '/js/audio/decode-worker.js',
   '/js/audio/worklet-bundle.js',
   '/js/input/keyboard.js', '/js/input/keymap.js', '/js/input/mouse.js', '/js/input/touch.js', '/js/input/softkbd.js',
-  '/js/ui/dom.js', '/js/ui/icons.js', '/js/ui/light.js', '/js/ui/toolbar.js', '/js/ui/stats.js', '/js/ui/extrakeys.js', '/js/ui/typing.js', '/js/ui/updates.js',
+  '/js/ui/dom.js', '/js/ui/icons.js', '/js/ui/light.js', '/js/ui/toolbar.js', '/js/ui/stats.js', '/js/ui/extrakeys.js', '/js/ui/typing.js', '/js/ui/updates.js', '/js/ui/people.js',
   '/icons/icon-512.png', '/icons/icon-maskable-512.png', '/icons/icon.svg', '/icons/icon-192.png', '/icons/apple-touch-icon.png',
   '/fonts/FunnelSans-latin-ext.woff2', '/fonts/FunnelDisplay-latin-ext.woff2', '/fonts/FunnelSans-latin.woff2', '/fonts/FunnelDisplay-latin.woff2', '/fonts/AtkinsonHyperlegibleMono-latin.woff2',
 ];

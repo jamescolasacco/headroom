@@ -20,7 +20,7 @@ final class StopBar {
             return
         }
         let first = viewers[0]
-        let who = first.guest ? "“\(first.device)” (guest)" : first.device
+        let who = first.label
         label.stringValue = viewers.count == 1 ? "\(who) is connected to \(host)" : "\(who) and \(viewers.count - 1) other\(viewers.count > 2 ? "s" : "") are connected"
         let p = panel ?? make()
         stopButton?.title = viewers.count == 1 ? "Stop" : "Stop all" // says what it ends
