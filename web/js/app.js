@@ -77,10 +77,15 @@ async function refreshAccount() {
   if (a === undefined) return; // signed out (or in again) here meanwhile
   if (!a) {
     signedOutNotice = 'You were signed out: from another device, or because your password changed.';
+    await morphing;
     if (!session) { rebuildSignIn(); renderHome(); }
     return;
   }
-  if (!session && snapshot() !== before) renderHome();
+  // Something changed (a computer checks in every 20 s: when it was last seen). Not under a screen shrinking into its
+  // tile: redrawing replaces the tiles, and a transition whose screen is gone ends on the spot (morph).
+  if (snapshot() === before) return;
+  await morphing;
+  if (!session) renderHome();
 }
 const snapshot = () => {
   const a = Account.loadAccount();
@@ -251,27 +256,96 @@ function hostCard(host) {
 
 /**
  * The one authored motion: the screen you tap grows into the session, and shrinks back into its tile when you
- * leave (View Transitions, where the browser has them and motion is welcome; otherwise it simply cuts).
+ * leave (View Transitions, where the browser has them; with reduced motion the two pages only cross-fade, and
+ * without View Transitions it simply cuts). The home screen isn't redrawn while it runs (refreshAccount waits for
+ * `morphing`): a new tile in place of the one the screen is shrinking into would end the transition on the spot.
  */
+let morphing = null; // the transition under way: settles once it's over
+let namedTile = null; // the tile named 'screen' for it (the session screen has its name in app.css)
 function morph(update, { from = null, to = () => null, leaving = false } = {}) {
-  if (!document.startViewTransition || matchMedia('(prefers-reduced-motion: reduce)').matches) { update(); return Promise.resolve(); }
+  if (!document.startViewTransition) { update(); return Promise.resolve(); }
+  const still = matchMedia('(prefers-reduced-motion: reduce)').matches; // nothing moves: the pages cross-fade
   const root = document.documentElement;
+  unnameTile(); // one that was cut short leaves no second 'screen' behind (two of one name would cancel this one)
   root.classList.toggle('leaving', leaving);
-  if (from) from.style.viewTransitionName = 'screen';
+  if (!still) nameTile(from);
   const t = document.startViewTransition(() => {
-    if (from) from.style.viewTransitionName = '';
+    unnameTile();
     update();
-    const target = to();
-    if (target) target.style.viewTransitionName = 'screen';
+    if (!still) nameTile(to());
   });
-  t.finished.catch(() => { }).finally(() => {
+  if (!still) t.ready.then(() => reshape(leaving)).catch(() => { });
+  const done = morphing = t.finished.catch(() => { }).then(() => {
+    if (morphing !== done) return; // a newer one took over, and tidies up after itself
+    morphing = null;
     root.classList.remove('leaving');
-    const target = to();
-    if (target) target.style.viewTransitionName = '';
+    unnameTile();
   });
   return t.updateCallbackDone.catch(() => { }); // the new state is in the page (a frame from now)
 }
+const nameTile = el => { if (el) { el.style.viewTransitionName = 'screen'; namedTile = el; } };
+const unnameTile = () => { namedTile?.style.removeProperty('view-transition-name'); namedTile = null; };
 const tileOf = id => id && $('host-list').querySelector(`.host[data-id="${CSS.escape(id)}"] .face`);
+
+/** CSS's cubic-bezier() as a function of time, for keyframes that carry their easing themselves. */
+function bezier(x1, y1, x2, y2) {
+  const at = (a, b, t) => ((1 - 3 * b + 3 * a) * t + 3 * b - 6 * a) * t * t + 3 * a * t;
+  return x => {
+    let lo = 0, hi = 1;
+    for (let i = 0; i < 24; i++) { const t = (lo + hi) / 2; if (at(x1, x2, t) < x) lo = t; else hi = t; }
+    return at(y1, y2, (lo + hi) / 2);
+  };
+}
+const easeScreen = bezier(0.32, 0.72, 0, 1); // --ease-screen (app.css)
+/** 0 before `a`, 1 after `b`, smooth between: when a picture fades, as a share of the transition. */
+const ramp = (s, a, b) => { const x = Math.min(Math.max((s - a) / (b - a), 0), 1); return x * x * (3 - 2 * x); };
+
+/**
+ * The screen moves on transforms and opacity only, which the compositor runs by itself (the browser's own morph
+ * animates the box's width and height, which only the main thread can do, and the session starts up there meanwhile).
+ * So the box is scaled, not resized, from where the old screen was to where the new one is; each picture in it is
+ * scaled back to keep its own shape, covering the box (which clips it, app.css); and the pictures cross-fade on the
+ * way. The browser's animations are kept (same start, same length), only their keyframes change. Anything unexpected
+ * leaves the browser's own morph as it is.
+ */
+function reshape(leaving) {
+  const root = document.documentElement;
+  const ua = (part, kind) => document.getAnimations().find(a => a.effect?.target === root
+    && a.effect.pseudoElement === `::view-transition-${part}(screen)` && String(a.animationName).startsWith(`-ua-view-transition-${kind}`));
+  const group = ua('group', 'group-anim'), fadeOut = ua('old', 'fade-out'), fadeIn = ua('new', 'fade-in');
+  if (!group || !fadeOut || !fadeIn) return; // only one of the two has a screen (a code's session): it fades
+  const frames = group.effect.getKeyframes();
+  // The browser's own boxes (old at 0, new at 1), in its coordinates: where the screen was, and where it goes.
+  const box = k => {
+    if (!k?.transform || !k.width || !k.height) return null;
+    const m = new DOMMatrixReadOnly(k.transform), w = parseFloat(k.width), h = parseFloat(k.height);
+    if (!m.is2D || m.b || m.c || !(w > 0) || !(h > 0)) return null;
+    // (its transform turns about the box's centre: a pressed tile is scaled a little)
+    return { x: m.e + w * (1 - m.a) / 2, y: m.f + h * (1 - m.d) / 2, w: w * m.a, h: h * m.d, natW: w, natH: h };
+  };
+  const a = box(frames.find(k => k.offset === 0)), b = box(frames.find(k => k.offset === 1));
+  if (!a || !b || b.w !== b.natW || b.h !== b.natH) return;
+  // The old picture covers the group's own (new-sized) box first (object-fit: cover), then is scaled from there.
+  const cover = Math.max(b.w / a.natW, b.h / a.natH);
+  const steps = 24, g = [], o = [], n = [];
+  for (let i = 0; i <= steps; i++) {
+    const s = i / steps, p = easeScreen(s);
+    const x = a.x + (b.x - a.x) * p, y = a.y + (b.y - a.y) * p, width = a.w + (b.w - a.w) * p, height = a.h + (b.h - a.h) * p;
+    const sx = width / b.w, sy = height / b.h;
+    g.push({ offset: s, transform: `matrix(${sx}, 0, 0, ${sy}, ${x - b.w / 2 * (1 - sx)}, ${y - b.h / 2 * (1 - sy)})` });
+    const uOld = Math.max(width / a.natW, height / a.natH) / cover, uNew = Math.max(sx, sy);
+    // Into a session: the tile gives way at once to the session waking up in the same light. Back: the picture
+    // stays while it shrinks, and the tile lights up under it as it lands.
+    const oldOpacity = 1 - (leaving ? ramp(s, 0.15, 0.7) : ramp(s, 0, 0.35));
+    const newOpacity = leaving ? ramp(s, 0.1, 0.55) : ramp(s, 0, 0.28);
+    o.push({ offset: s, opacity: oldOpacity, transform: `scale(${uOld / sx}, ${uOld / sy})` });
+    n.push({ offset: s, opacity: newOpacity, transform: `scale(${uNew / sx}, ${uNew / sy})` });
+  }
+  for (const [anim, keyframes] of [[group, g], [fadeOut, o], [fadeIn, n]]) {
+    anim.effect.setKeyframes(keyframes);
+    anim.effect.updateTiming({ easing: 'linear' }); // the keyframes carry the easing
+  }
+}
 
 /**
  * A computer that's asleep (or off) isn't refused: the session waits for it. A sleeping Mac wakes for a moment every

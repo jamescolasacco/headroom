@@ -146,8 +146,8 @@ still uses them; new code uses the names above.
 ## Motion
 
 - **One authored moment:** the device's screen grows into the session (View Transitions, 420ms,
-  `cubic-bezier(0.32, 0.72, 0, 1)`) and shrinks back into its tile on the way out (300ms). Where the browser can't, or
-  motion is reduced, it cuts.
+  `cubic-bezier(0.32, 0.72, 0, 1)`) and shrinks back into its tile on the way out (300ms), on transforms and opacity
+  only. With reduced motion the two pages cross-fade (200ms); where the browser can't, it cuts.
 - Everything else is small and quick: transitions (not keyframes) for anything toggled; `@starting-style` for
   entrances; easing `cubic-bezier(0.23, 1, 0.32, 1)`; exits shorter than entrances (toast 260 in / 180 out; dialog
   220 / 150).
