@@ -36,6 +36,12 @@ function handle(m) {
     case 'chunk':
       core?.decode(m);
       break;
+    case 'watch': // a watch stream (docs/PROTOCOL.md section 7) or the live one
+      core?.setWatch(m.on);
+      break;
+    case 'audio-clock': // what the speaker plays now (watch stream with sound on), or null
+      core?.setAudioClock(m.clock);
+      break;
     case 'close':
       core?.close();
       core = null;

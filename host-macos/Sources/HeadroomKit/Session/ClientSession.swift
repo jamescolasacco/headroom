@@ -17,6 +17,10 @@ import NIOWebSocket
 /// ceiling leaves room for the sound. If the path can't
 /// carry the sound (AudioRateWatch), it steps down: lossless -> Opus 510 -> 256 -> 128 -> 64 kbps, each step announced
 /// with `audio-mode`; only the viewer moves it back up.
+///
+/// A watch stream (docs/PROTOCOL.md section 7: the viewer asks for it, and the session can't control): frames queue
+/// for a moment instead of being skipped (WatchFlow), the bitrate gives way before any session in control does, frames
+/// unsent 500 ms after capture are dropped for a keyframe, and the cursor comes timed (0x06).
 public final class ClientSession: WebSocketPeer, VideoSink {
     public let id = Bytes.base64Url(Bytes.random(6))
     public let connectedAt = Date()
@@ -107,6 +111,11 @@ public final class ClientSession: WebSocketPeer, VideoSink {
 
     // Flow control / congestion state, under `flowLock` (touched by the pipeline and the event loop too).
     private let flowLock = NSLock()
+    /// A watch stream: asked for by the viewer, and the session can't control (updateWatch). Under `flowLock`.
+    private var watchAsked = false
+    private var watchActive = false
+    private var watchFlow = WatchFlow()
+    private var watchDrops = 0
     /// Frames sent and not acked yet. `behind`: sent while a sharpening pass was still on its way.
     private var inflight: [UInt32: (sentUs: Int64, bytes: Int, refinement: Bool, behind: Bool, firstUs: Int64, firstBytes: Int, paceKbps: Int)] = [:]
     private var inflightBytes = 0
@@ -285,6 +294,7 @@ public final class ClientSession: WebSocketPeer, VideoSink {
             "limits": ["maxFps": cfg.video.maxFps, "maxBitrateKbps": cfg.video.maxBitrateKbps],
             "elevated": false,
             "hostTimeUs": Clock.nowUs,
+            "watch": 1, // a session that can't control may ask for the watch stream
         ]) { _, new in new })
         welcomeSentUs = Clock.nowUs
         if !viewOnly && !Permissions.accessibility && !TestInput.enabled { // test input posts nothing: no permission needed
@@ -318,6 +328,7 @@ public final class ClientSession: WebSocketPeer, VideoSink {
             p["audio"] = audio
             self.sendJson(["t": "permissions", "permissions": p])
             Log.info("session", "\(self.id): now control=\(r.input) files=\(r.files) clipboard=\(r.clipboard) sound=\(audio)")
+            self.updateWatch()
         }
     }
 
@@ -381,6 +392,9 @@ public final class ClientSession: WebSocketPeer, VideoSink {
             startStream(root)
         case "keyframe":
             pipeline?.requestKeyframe()
+        case "watch":
+            flowLock.lock(); watchAsked = root.boolIfPresent("on") ?? true; flowLock.unlock()
+            updateWatch()
         case "monitors":
             sendJson(["t": "monitors", "monitors": Displays.enumerate().map(\.json)])
         case "clip" where rights.clipboard:
@@ -522,7 +536,43 @@ public final class ClientSession: WebSocketPeer, VideoSink {
 
     private func onCursorMoved(_ s: CaptureSource) {
         let c = s.cursor
-        transport?.sendBinary(Wire.cursorPos(x: c.x, y: c.y, visible: c.visible))
+        if watching {
+            transport?.sendBinary(Wire.cursorTimed(x: c.x, y: c.y, visible: c.visible, shapeId: s.shape?.id ?? 0, us: Clock.nowUs))
+        } else {
+            transport?.sendBinary(Wire.cursorPos(x: c.x, y: c.y, visible: c.visible))
+        }
+    }
+
+    /// Whether this is a watch stream now.
+    private var watching: Bool { flowLock.lock(); defer { flowLock.unlock() }; return watchActive }
+
+    /// A watch stream or the live one again, as asked for and as the session's control allows (docs/PROTOCOL.md
+    /// section 7). Back to live, frames queued for the delay it no longer has go, and a whole picture starts afresh.
+    private func updateWatch() {
+        flowLock.lock()
+        let active = watchAsked && viewOnly
+        let changed = active != watchActive
+        watchActive = active
+        if changed { watchFlow.reset() }
+        flowLock.unlock()
+        guard changed else { return }
+        Log.info("session", "\(id): \(active ? "watch stream (view only: in sync, a little behind live)" : "live stream")")
+        if !active, let t = transport, !t.dropUnsentVideo(capturedBeforeUs: nil).isEmpty { pipeline?.requestKeyframe() }
+        if let src = cursorSource { onCursorMoved(src) } // the cursor as this stream sends it
+    }
+
+    /// A watch stream whose oldest frame not yet started was captured 500 ms ago: the viewer is jumping to live, so the
+    /// frames still waiting go and a keyframe follows (WatchFlow).
+    private func catchUpWatch() {
+        guard watching, let t = transport else { return }
+        let dropped = t.dropUnsentVideo(capturedBeforeUs: Clock.nowUs - WatchFlow.dropAfterUs)
+        guard !dropped.isEmpty else { return }
+        flowLock.lock()
+        watchFlow.dropped(dropped)
+        watchDrops += dropped.count
+        flowLock.unlock()
+        Log.debug("session", "\(id): watch stream behind; dropped \(dropped.count) unsent frames for a keyframe")
+        pipeline?.requestKeyframe()
     }
 
     private func onCursorShape(_ s: CaptureSource, _ shape: CursorShape) {
@@ -532,6 +582,10 @@ public final class ClientSession: WebSocketPeer, VideoSink {
         transport?.sendBinary(cached
             ? Wire.cursorShapeMessage(id: shape.id, w: 0, h: 0, hotX: 0, hotY: 0, rgba: nil)
             : Wire.cursorShapeMessage(id: shape.id, w: shape.width, h: shape.height, hotX: shape.hotX, hotY: shape.hotY, rgba: shape.rgba))
+        if watching { // a watch stream shows it at its moment, with the position then
+            let c = s.cursor
+            transport?.sendBinary(Wire.cursorTimed(x: c.x, y: c.y, visible: c.visible, shapeId: shape.id, us: Clock.nowUs))
+        }
     }
 
     // ------------------------------------------------------------------------------------------- clipboard / audio
@@ -819,6 +873,10 @@ public final class ClientSession: WebSocketPeer, VideoSink {
 
     public func onVideoFrame(_ frame: EncodedVideoFrame) {
         transport?.sendVideo(frame)
+        flowLock.lock()
+        if watchActive { watchFlow.sent(frameId: frame.frameId, captureUs: frame.captureTimeUs) }
+        flowLock.unlock()
+        catchUpWatch()
         statsLock.lock()
         framesSinceTick += 1
         bytesSinceTick += frame.data.count
@@ -840,7 +898,9 @@ public final class ClientSession: WebSocketPeer, VideoSink {
         let queued = transport?.videoQueued ?? 1
         let now = Clock.nowUs
         flowLock.lock(); defer { flowLock.unlock() }
-        let ok = queued == 0 && (inflight.isEmpty || (inflightBytes < inflightBudgetBytes() && inflight.count < 12))
+        // A watch stream queues for a moment rather than skip (WatchFlow); the live one never queues.
+        let ok = watchActive ? watchFlow.canQueue(nowUs: now)
+            : queued == 0 && (inflight.isEmpty || (inflightBytes < inflightBudgetBytes() && inflight.count < 12))
         // The pipeline polls this every ~2 ms while it holds a frame, so what signals congestion is how *long*
         // a ready frame waited — not how many times we were asked.
         if !ok {
@@ -923,6 +983,7 @@ public final class ClientSession: WebSocketPeer, VideoSink {
         flowLock.lock()
         let now = Clock.nowUs
         var newPace = 0
+        if watchActive { watchFlow.acked(frameId: frameId) }
         // Acks are cumulative-ish: anything older than the acked frame is also delivered.
         for (fid, v) in inflight where Int32(bitPattern: fid &- frameId) <= 0 {
             inflight[fid] = nil
@@ -1018,6 +1079,7 @@ public final class ClientSession: WebSocketPeer, VideoSink {
         }
         attachCursor()
         if waitingStart != nil { followDisplays(now) }
+        catchUpWatch()
         adaptBitrate(now)
         if now - lastStatsUs >= 1_000_000 {
             lastStatsUs = now
@@ -1041,6 +1103,7 @@ public final class ClientSession: WebSocketPeer, VideoSink {
         let capacityKbps = priorityActive ? rateMeter.kbps(nowUs: now) : nil
         let soundWire = Double(AudioService.wireKbps(effectiveAudioFormat))
         lastPathQueueMs = pathQueue
+        let controlCongested = SessionManager.controlCongested(nowUs: now)
         flowLock.lock()
         let blocked = blockedUsSinceTick + (blockedSinceUs != 0 ? now - blockedSinceUs : 0)
         blockedUsSinceTick = 0
@@ -1058,8 +1121,12 @@ public final class ClientSession: WebSocketPeer, VideoSink {
         // (canSendRefinement), so they never count.
         // With audio priority the threshold is 25 ms, and sound that waited over 25 ms for the socket counts too.
         let audioLate = priorityFlow && audioWaitUs > 25_000
-        congestedTicks = blocked > 100_000 || queueDelay > Self.congestionDelayMs(priority: priorityFlow) || audioLate ? congestedTicks + 1 : 0
+        // A watch stream gives way first: earlier on the path's queue, on its own frames waiting, and while a session in
+        // control on this computer is congested (WatchFlow).
+        let watchCongested = watchActive && watchFlow.congested(nowUs: now, queueDelayMs: queueDelay, controlCongested: controlCongested)
+        congestedTicks = blocked > 100_000 || queueDelay > Self.congestionDelayMs(priority: priorityFlow) || audioLate || watchCongested ? congestedTicks + 1 : 0
         let congested = congestedTicks >= 2
+        let inControl = !watchActive && !viewOnly
         var target = targetKbps
         if congested {
             lastCongestionUs = now
@@ -1070,7 +1137,7 @@ public final class ClientSession: WebSocketPeer, VideoSink {
                 let next = Double(target) * (blocked > 200_000 ? 0.7 : 0.8)
                 target = Int(max(Double(minKbps), next))
             }
-        } else if now - lastCongestionUs > 2_000_000 && now - lastRateChangeUs > 1_000_000 && sentLastSecondKbps() > Double(target) * 0.5 {
+        } else if now - lastCongestionUs > (watchActive ? WatchFlow.calmBeforeUpUs : 2_000_000) && now - lastRateChangeUs > 1_000_000 && sentLastSecondKbps() > Double(target) * 0.5 {
             // Up only while the stream uses at least half of it: a screen that's mostly still says nothing about
             // what the link can carry (between page jumps the target climbed to 33 Mb/s on a 10 Mb/s link).
             target = min(maxKbps, Int(Double(target) * 1.12) + 200)
@@ -1101,6 +1168,8 @@ public final class ClientSession: WebSocketPeer, VideoSink {
         // The picture has yielded (paced to what the path carries for it, its bitrate cut to near its floor).
         let videoAtFloor = targetKbps <= minKbps * 2
         flowLock.unlock()
+        // In control and congested: watch streams on this computer give way (WatchFlow).
+        if congested && inControl { SessionManager.noteControlCongestion(nowUs: now) }
         if apply { pipeline.setBitrate(target) }
         if pace > 0 { transport?.setVideoPace(kbps: pace) }
         let needKbps = Self.needKbps(effectiveAudioFormat)
@@ -1144,6 +1213,13 @@ public final class ClientSession: WebSocketPeer, VideoSink {
             "frameRttMs": (srtt * 10).rounded() / 10,
             "minRttMs": (minRtt * 10).rounded() / 10,
         ]
+        flowLock.lock()
+        if watchActive {
+            stats["watch"] = true
+            stats["watchLagMs"] = Double(watchFlow.lagUs(nowUs: now)) / 1000
+            stats["watchDropped"] = watchDrops
+        }
+        flowLock.unlock()
         if priorityActive, let t = transport {
             // How long sound waited from being queued to reaching the socket (last second), and what's still waiting.
             let r = t.takeAudioQueueReport()

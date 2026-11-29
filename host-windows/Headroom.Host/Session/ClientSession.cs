@@ -37,6 +37,10 @@ namespace Headroom.Host.Session;
 /// ~1.5x the bandwidth-delay product. Sharpening passes of a still screen ask <see cref="CanSendRefinement"/>
 /// instead: only into an idle path. The client acks each frame on arrival, which gives us delivery rate and
 /// queueing delay (RTT above the observed minimum) — the inputs to the bitrate controller.
+///
+/// A watch stream (docs/PROTOCOL.md section 7: the viewer asks for it, and the session can't control): frames queue for a
+/// moment instead of being skipped (WatchFlow), the bitrate gives way before any session in control does, frames unsent
+/// 500 ms after capture are dropped for a keyframe, and the cursor comes timed (0x06).
 /// </summary>
 public sealed class ClientSession : IVideoSink
 {
@@ -48,6 +52,11 @@ public sealed class ClientSession : IVideoSink
     private readonly Stopwatch _clock = Stopwatch.StartNew();
     /// <summary>Where <see cref="_clock"/> started, as a Stopwatch timestamp: puts times taken elsewhere (when sound was captured) on it.</summary>
     private readonly long _clockStart = Stopwatch.GetTimestamp();
+    /// <summary>
+    /// Where the video pipeline's clock started, on <see cref="_clock"/>: puts its frames' capture times on this session's
+    /// clock (OnVideoFrame), with the sound's and the cursor's, which a watch stream plays on one.
+    /// </summary>
+    private long _videoClockStartUs;
     private readonly InputContext _input = new();
 
     private readonly ConcurrentQueue<(byte[] Data, WebSocketMessageType Type)> _control = new();
@@ -171,6 +180,11 @@ public sealed class ClientSession : IVideoSink
 
     // flow control / congestion state
     private readonly object _flowGate = new();
+    // A watch stream: asked for by the viewer, and the session can't control (UpdateWatch). Under _flowGate.
+    private bool _watchAsked;
+    private bool _watchActive;
+    private readonly WatchFlow _watchFlow = new();
+    private int _watchDrops;            // unsent frames dropped for a keyframe (CatchUpWatch), since the session began
     /// <summary>
     /// Frames sent and not acked yet. Behind: sent while a sharpening pass was still on its way. FirstUs, FirstBytes:
     /// when its first fragment went and how big it was; PaceKbps: the video pace then (audio priority's path estimate).
@@ -383,6 +397,7 @@ public sealed class ClientSession : IVideoSink
             limits = new { maxFps = cfg.Video.MaxFps, maxBitrateKbps = cfg.Video.MaxBitrateKbps },
             elevated = InputInjector.IsSystem,
             hostTimeUs = NowUs,
+            watch = 1, // a session that can't control may ask for the watch stream
             resumeToken,
             support = resumeToken != null ? true : (bool?)null,
             relayPath,
@@ -477,6 +492,7 @@ public sealed class ClientSession : IVideoSink
             permissions = new { input = r.Input, files = r.Files, clipboard = r.Clipboard, audio },
         });
         Log.Info("session", $"{Id}: now control={r.Input} files={r.Files} clipboard={r.Clipboard} sound={audio}");
+        UpdateWatch();
     }
 
     /// <summary>Follows clipboard changes on this PC while the session may share the clipboard and is streaming.</summary>
@@ -624,6 +640,10 @@ public sealed class ClientSession : IVideoSink
             case "keyframe":
                 _pipeline?.RequestKeyframe();
                 break;
+            case "watch":
+                lock (_flowGate) _watchAsked = BoolIfPresent(root, "on") ?? true;
+                UpdateWatch();
+                break;
             case "monitors":
                 Enqueue(new { t = "monitors", monitors = Displays.Enumerate().Select(MonitorJson).ToArray() });
                 break;
@@ -740,6 +760,7 @@ public sealed class ClientSession : IVideoSink
         };
         if (_pipeline == null)
         {
+            _videoClockStartUs = NowUs; // its clock starts with it
             _pipeline = new VideoPipeline(settings, this, _epochBase);
         }
         else
@@ -774,7 +795,55 @@ public sealed class ClientSession : IVideoSink
         _cursorSource = null;
     }
 
-    private void OnCursorMoved(CaptureSource src) => EnqueueBinary(Wire.CursorPos(src.CursorX, src.CursorY, src.CursorVisible));
+    private void OnCursorMoved(CaptureSource src)
+    {
+        if (Watching) EnqueueBinary(Wire.CursorTimed(src.CursorX, src.CursorY, src.CursorVisible, src.Shape?.Id ?? 0, NowUs));
+        else EnqueueBinary(Wire.CursorPos(src.CursorX, src.CursorY, src.CursorVisible));
+    }
+
+    /// <summary>Whether this is a watch stream now.</summary>
+    private bool Watching
+    {
+        get { lock (_flowGate) return _watchActive; }
+    }
+
+    /// <summary>
+    /// A watch stream or the live one again, as asked for and as the session's control allows (docs/PROTOCOL.md section 7).
+    /// Back to live, frames queued for the delay it no longer has go, and a whole picture starts afresh.
+    /// </summary>
+    private void UpdateWatch()
+    {
+        bool active, changed;
+        lock (_flowGate)
+        {
+            active = _watchAsked && _viewOnly;
+            changed = active != _watchActive;
+            _watchActive = active;
+            if (changed) _watchFlow.Reset();
+        }
+        if (!changed) return;
+        Log.Info("session", active ? $"{Id}: watch stream (view only: in sync, a little behind live)" : $"{Id}: live stream");
+        if (!active && DropUnsentVideo(null).Count > 0) _pipeline?.RequestKeyframe();
+        if (_cursorSource is { } src) OnCursorMoved(src); // the cursor as this stream sends it
+    }
+
+    /// <summary>
+    /// A watch stream whose oldest frame not yet started was captured 500 ms ago: the viewer is jumping to live, so the
+    /// frames still waiting go and a keyframe follows (WatchFlow).
+    /// </summary>
+    private void CatchUpWatch()
+    {
+        if (!Watching) return;
+        var dropped = DropUnsentVideo(NowUs - WatchFlow.DropAfterUs);
+        if (dropped.Count == 0) return;
+        lock (_flowGate)
+        {
+            _watchFlow.Dropped(dropped);
+            _watchDrops += dropped.Count;
+        }
+        Log.Debug("session", $"{Id}: watch stream behind; dropped {dropped.Count} unsent frames for a keyframe");
+        _pipeline?.RequestKeyframe();
+    }
 
     private void OnCursorShape(CaptureSource src, CursorShape shape)
     {
@@ -783,6 +852,8 @@ public sealed class ClientSession : IVideoSink
         EnqueueBinary(cached
             ? Wire.CursorShapeMessage(shape.Id, 0, 0, 0, 0, null)
             : Wire.CursorShapeMessage(shape.Id, shape.Width, shape.Height, shape.HotX, shape.HotY, shape.Rgba));
+        // A watch stream shows it at its moment, with the position then.
+        if (Watching) EnqueueBinary(Wire.CursorTimed(src.CursorX, src.CursorY, src.CursorVisible, shape.Id, NowUs));
     }
 
     // ------------------------------------------------------------------------------------------- clipboard / audio
@@ -1379,9 +1450,14 @@ public sealed class ClientSession : IVideoSink
 
     public void OnVideoFrame(EncodedVideoFrame frame)
     {
+        // The capture time on this session's clock (it was on the pipeline's), as the sound's and the cursor's are: a watch
+        // stream plays them on one.
+        frame = frame with { CaptureTimeUs = frame.CaptureTimeUs + _videoClockStartUs };
         Interlocked.Increment(ref _videoQueued);
         _video.Enqueue(frame);
         _sendSignal.Release();
+        lock (_flowGate) if (_watchActive) _watchFlow.Sent(frame.FrameId, frame.CaptureTimeUs);
+        CatchUpWatch();
         Interlocked.Increment(ref _framesSinceTick);
         Interlocked.Add(ref _bytesSinceTick, frame.Data.Length);
     }
@@ -1412,19 +1488,18 @@ public sealed class ClientSession : IVideoSink
         get
         {
             bool ok;
-            if (Volatile.Read(ref _videoQueued) > 0) ok = false;
-            // Audio priority: sound waiting to be sent means the connection is full, and the picture gives way first.
-            else if (_priority && _audio.Count > 2) ok = false;
-            else
+            long now = NowUs;
+            lock (_flowGate)
             {
-                lock (_flowGate)
-                {
-                    ok = _inflight.Count == 0 || (_inflightBytes < InflightBudgetBytes() && _inflight.Count < 12);
-                }
+                // A watch stream queues for a moment rather than skip (WatchFlow); the live one never queues.
+                if (_watchActive) ok = _watchFlow.CanQueue(now);
+                else if (Volatile.Read(ref _videoQueued) > 0) ok = false;
+                // Audio priority: sound waiting to be sent means the connection is full, and the picture gives way first.
+                else if (_priority && _audio.Count > 2) ok = false;
+                else ok = _inflight.Count == 0 || (_inflightBytes < InflightBudgetBytes() && _inflight.Count < 12);
             }
             // The pipeline polls this every ~2 ms while it holds a frame, so what signals congestion is
             // how *long* a ready frame waited — not how many times we were asked.
-            long now = NowUs;
             lock (_flowGate)
             {
                 if (!ok)
@@ -1500,6 +1575,7 @@ public sealed class ClientSession : IVideoSink
         if (_priority) lock (_pingGate) _stalls.Evidence(now);
         lock (_flowGate)
         {
+            if (_watchActive) _watchFlow.Acked(frameId);
             // Acks are cumulative-ish: anything older than the acked frame is also delivered.
             var acked = _inflight.Where(kv => (int)(kv.Key - frameId) <= 0).ToList();
             foreach (var kv in acked)
@@ -1557,6 +1633,22 @@ public sealed class ClientSession : IVideoSink
     {
         _control.Enqueue((data, WebSocketMessageType.Binary));
         _sendSignal.Release();
+    }
+
+    /// <summary>
+    /// A watch stream catching up (WatchFlow): when the oldest frame not yet started was captured before
+    /// <paramref name="capturedBeforeUs"/> (or always, null), every frame not yet started goes, and their ids come back (the
+    /// one being sent finishes). The next frame must be a keyframe: the ones dropped were references.
+    /// </summary>
+    private List<uint> DropUnsentVideo(long? capturedBeforeUs)
+    {
+        var ids = new List<uint>();
+        if (!_video.TryPeek(out var first)) return ids;
+        if (capturedBeforeUs is { } t && first.CaptureTimeUs >= t) return ids;
+        // The send loop may take the oldest meanwhile: it goes out, and the ones after it still go here.
+        while (_video.TryDequeue(out var frame)) ids.Add(frame.FrameId);
+        Interlocked.Add(ref _videoQueued, -ids.Count);
+        return ids;
     }
 
     private static readonly JsonSerializerOptions JsonOpts = new() { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
@@ -1690,6 +1782,7 @@ public sealed class ClientSession : IVideoSink
                 carried = _stepCarriedKbps;
             }
             if (step) StepAudioDown(carried, 0, $"its queue here held over 300 ms for 2 s while the path carried {carried:0} kbps of it");
+            CatchUpWatch();
             AdaptBitrate(now);
             if (now - lastStats >= 1_000_000)
             {
@@ -1762,7 +1855,8 @@ public sealed class ClientSession : IVideoSink
         int pacedWaits = priority ? TakePacedWaits() : 0;
         double? capacityKbps = priority ? PathRateKbps(now) : null;
         double soundWire = _audioWireKbps;
-        bool congested;
+        bool controlCongested = SessionManager.ControlCongested();
+        bool congested, watch, inControl;
         long blocked;
         double usedKbps;
         lock (_flowGate)
@@ -1783,9 +1877,16 @@ public sealed class ClientSession : IVideoSink
             // idle path (CanSendRefinement), so they never count. With audio priority the threshold is 25 ms, and sound
             // that waited over 25 ms for the socket counts too.
             bool audioLate = priority && audioWaitUs > 25_000;
-            _congestedTicks = blocked > 100_000 || queueDelay > CongestionDelayMs(priority) || audioLate ? _congestedTicks + 1 : 0;
+            // A watch stream gives way first: earlier on the path's queue, on its own frames waiting, and while a session in
+            // control on this computer is congested (WatchFlow).
+            watch = _watchActive;
+            bool watchCongested = watch && _watchFlow.Congested(now, queueDelay, controlCongested);
+            _congestedTicks = blocked > 100_000 || queueDelay > CongestionDelayMs(priority) || audioLate || watchCongested ? _congestedTicks + 1 : 0;
             congested = _congestedTicks >= 2;
+            inControl = !watch && !_viewOnly;
         }
+        // In control and congested: watch streams on this computer give way (WatchFlow).
+        if (congested && inControl) SessionManager.NoteControlCongestion();
         int target = _targetKbps;
         if (congested)
         {
@@ -1799,7 +1900,7 @@ public sealed class ClientSession : IVideoSink
                 target = (int)Math.Max(_minKbps, next);
             }
         }
-        else if (now - _lastCongestionUs > 2_000_000 && now - _lastRateChangeUs > 1_000_000 && usedKbps > target * 0.5)
+        else if (now - _lastCongestionUs > (watch ? WatchFlow.CalmBeforeUpUs : 2_000_000) && now - _lastRateChangeUs > 1_000_000 && usedKbps > target * 0.5)
         {
             // Up only while the stream uses at least half of it: a screen that's mostly still says nothing about
             // what the link can carry (between page jumps the target climbed to 33 Mb/s on a 10 Mb/s link).
@@ -1874,6 +1975,16 @@ public sealed class ClientSession : IVideoSink
         _statsKbps = Interlocked.Exchange(ref _bytesSinceTick, 0) * 8 / 1000.0 / secs;
         double minRtt, srtt;
         lock (_flowGate) { minRtt = _minRttMs == double.MaxValue ? 0 : _minRttMs; srtt = _srttMs; }
+        // A watch stream: how long its oldest frame on the way has been, and the unsent frames it dropped for a keyframe.
+        bool watching;
+        double watchLagMs;
+        int watchDropped;
+        lock (_flowGate)
+        {
+            watching = _watchActive;
+            watchLagMs = _watchFlow.LagUs(now) / 1000.0;
+            watchDropped = _watchDrops;
+        }
         if (!_priority)
         {
             Enqueue(new
@@ -1886,6 +1997,9 @@ public sealed class ClientSession : IVideoSink
                 encoder = _pipeline?.EncoderName,
                 frameRttMs = Math.Round(srtt, 1),
                 minRttMs = Math.Round(minRtt, 1),
+                watch = watching ? true : (bool?)null,
+                watchLagMs = watching ? watchLagMs : (double?)null,
+                watchDropped = watching ? watchDropped : (int?)null,
             });
             return;
         }
@@ -1902,6 +2016,9 @@ public sealed class ClientSession : IVideoSink
             encoder = _pipeline?.EncoderName,
             frameRttMs = Math.Round(srtt, 1),
             minRttMs = Math.Round(minRtt, 1),
+            watch = watching ? true : (bool?)null,
+            watchLagMs = watching ? watchLagMs : (double?)null,
+            watchDropped = watching ? watchDropped : (int?)null,
             audioQueueMs = Math.Round(r.P95Ms, 1, MidpointRounding.AwayFromZero),
             audioQueueMaxMs = Math.Round(r.MaxMs, 1, MidpointRounding.AwayFromZero),
             audioBacklogMs = Math.Round(r.BacklogMs, 1, MidpointRounding.AwayFromZero),
@@ -2002,6 +2119,9 @@ public sealed class ClientSession : IVideoSink
 
     private static bool Bool(JsonElement e, string name) =>
         e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.True;
+
+    private static bool? BoolIfPresent(JsonElement e, string name) =>
+        e.TryGetProperty(name, out var v) && v.ValueKind is JsonValueKind.True or JsonValueKind.False ? v.GetBoolean() : null;
 }
 
 /// <summary>

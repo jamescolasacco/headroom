@@ -104,6 +104,8 @@ public final class VideoPipeline {
     private var bitstream = H264Bitstream()
     private var configSentForEpoch = -1
     private var frameId: UInt32 = 0
+    private var lastCaptureUs: Int64 = 0 // the last frame's time (encodeOne: they only go forward), or the source's start
+    private var lastEncodedVersion: Int64 = -1 // the picture last encoded (a frame's time is its capture only once)
     private var lastEncodeMsValue = 0.0
     private var encoderNameValue: String?
     // Sharpening passes of the still picture now on screen (`stillSeq` counts new pictures): how many came out tiny
@@ -330,6 +332,9 @@ public final class VideoPipeline {
         signal = sig
         stateLock.unlock()
         lastStatus = .starting
+        // A shared capture's picture may be older than this stream: its frames' times start from now.
+        lastCaptureUs = max(lastCaptureUs, Clock.nowUs)
+        lastEncodedVersion = -1
     }
 
     private func detachSource() {
@@ -392,10 +397,17 @@ public final class VideoPipeline {
     /// Encodes the newest picture: a sharpening pass (`sharpen`) only if it's still the one last sent
     /// (`stillVersion`); one that changed meanwhile goes out as the new picture it is.
     private func encodeOne(_ src: CaptureSource, key: Bool, sharpen: Bool, stillVersion: Int64) -> (version: Int64, refinement: Bool)? {
-        guard let enc = encoder, enc.inFlight < Self.maxEncoderInFlight, let newest = src.latestAndVersion else { return nil }
-        let (pb, version) = newest
+        guard let enc = encoder, enc.inFlight < Self.maxEncoderInFlight, let newest = src.latestFrame else { return nil }
+        let (pb, version, capturedUs) = newest
         let refinement = sharpen && version == stillVersion
-        let us = Clock.nowUs
+        // A picture new since the last frame carries the time the screen first looked like it (the time its sound has: a
+        // watch stream plays the two together). The same picture again (a sharpening pass, or a keyframe of a still
+        // screen) is the screen as it looks now: now. Never earlier than the last frame or this source's start (a still
+        // screen's picture can be minutes old), so a stream's first frame isn't "late" and dropped for it.
+        let now = Clock.nowUs
+        let us = max(lastCaptureUs + 1, refinement || version == lastEncodedVersion ? now : min(now, capturedUs))
+        lastCaptureUs = us
+        lastEncodedVersion = version
         stateLock.lock()
         if refinement { passSeq[us] = stillSeq } else { stillSeq += 1; tinyPasses = 0; passSeq.removeAll() }
         stateLock.unlock()

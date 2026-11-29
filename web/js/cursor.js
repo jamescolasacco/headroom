@@ -24,7 +24,8 @@ export class CursorRenderer {
     this._placeOverlay();
   }
 
-  setShape({ id, w, h, hotX, hotY, rgba }) {
+  /** A shape from the computer, shown now (or only kept, `show` false: a watch stream shows it at its moment). */
+  setShape({ id, w, h, hotX, hotY, rgba }, show = true) {
     let s = this.shapes.get(id);
     if (!s && rgba) {
       const c = document.createElement('canvas');
@@ -34,7 +35,16 @@ export class CursorRenderer {
       this.shapes.set(id, s);
       if (this.shapes.size > 64) this.shapes.delete(this.shapes.keys().next().value);
     }
-    if (!s) return;
+    if (s && show) this._use(s);
+  }
+
+  /** A shape kept earlier, by its id (a watch stream's timed report names it). */
+  showShape(id) {
+    const s = this.shapes.get(id);
+    if (s && s !== this.current) this._use(s);
+  }
+
+  _use(s) {
     this.current = s;
     this.el.replaceChildren(s.canvas);
     this._applyCss();

@@ -105,6 +105,12 @@ public sealed class VideoPipeline : IDisposable
     private readonly IVideoSink _sink;
     private readonly Thread _thread;
     private readonly Stopwatch _clock = Stopwatch.StartNew();
+    /// <summary>Where <see cref="_clock"/> started, as a Stopwatch timestamp: puts capture times (DXGI's) on it.</summary>
+    private readonly long _clockStartTicks = Stopwatch.GetTimestamp();
+    // The last frame's time (EncodeOne: they only go forward), or the source's start; and the picture last encoded (a
+    // frame's time is its capture only once). Pipeline thread only.
+    private long _lastCaptureUs;
+    private long _lastEncodedVersion = -1;
     private H264Bitstream _bitstream = new();
     private volatile bool _stop;
     private volatile bool _keyframeRequested = true;
@@ -354,6 +360,9 @@ public sealed class VideoPipeline : IDisposable
         _signal = _source.Subscribe();
         _lastStatus = CaptureStatus.Starting;
         _lastDetail = null;
+        // A shared capture's picture may be older than this stream: its frames' times start from now.
+        _lastCaptureUs = Math.Max(_lastCaptureUs, ElapsedUs);
+        _lastEncodedVersion = -1;
     }
 
     private void DetachSource()
@@ -431,13 +440,21 @@ public sealed class VideoPipeline : IDisposable
         var tex = _nv12[_poolIndex]!;
         _poolIndex = (_poolIndex + 1) % NV12PoolSize;
 
-        long captureUs = ElapsedUs;
         var conv = _converter!;
-        long v = 0;
-        // The version is read while the picture is held, so it's the version of what's converted.
-        if (!src.WithLatest(latest => { v = src.FrameVersion; conv.Convert(latest, tex); })) return false;
+        long v = 0, capturedTicks = 0;
+        // The version (and when the screen looked like it) are read while the picture is held: they're what's converted.
+        if (!src.WithLatest(latest => { v = src.FrameVersion; capturedTicks = src.FrameCapturedTicks; conv.Convert(latest, tex); })) return false;
         version = v;
         refinement = sharpen && v == stillVersion;
+        // A picture new since the last frame carries the time the screen first looked like it (the time its sound has: a
+        // watch stream plays the two together). The same picture again (a sharpening pass, or a keyframe of a still
+        // screen) is the screen as it looks now: now. Never earlier than the last frame or this source's start (a still
+        // screen's picture can be minutes old), so a stream's first frame isn't "late" and dropped for it.
+        long nowUs = ElapsedUs;
+        long capturedUs = capturedTicks != 0 ? (long)((capturedTicks - _clockStartTicks) * (1_000_000.0 / Stopwatch.Frequency)) : nowUs;
+        long captureUs = Math.Max(_lastCaptureUs + 1, refinement || v == _lastEncodedVersion ? nowUs : Math.Min(nowUs, capturedUs));
+        _lastCaptureUs = captureUs;
+        _lastEncodedVersion = v;
         long hns = captureUs * 10;
         lock (_captureTimes)
         {
