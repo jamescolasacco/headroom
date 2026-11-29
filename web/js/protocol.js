@@ -1,6 +1,6 @@
 // Binary wire format shared with the hosts (host-windows/.../Session/Wire.cs, host-macos/.../Session/Wire.swift). Little-endian.
 
-export const H2C = { VIDEO: 0x01, CURSOR_POS: 0x02, AUDIO: 0x03, CURSOR_SHAPE: 0x05 };
+export const H2C = { VIDEO: 0x01, CURSOR_POS: 0x02, AUDIO: 0x03, CURSOR_SHAPE: 0x05, CURSOR_TIMED: 0x06 };
 export const C2H = { MOUSE_ABS: 0x10, MOUSE_REL: 0x11, MOUSE_BUTTON: 0x12, MOUSE_WHEEL: 0x13, KEY: 0x14, FRAME_ACK: 0x15, TOUCH_PINCH: 0x16 };
 export const VIDEO_HEADER = 28;
 export const VF = { KEY: 1, FIRST: 2, LAST: 4, REFINE: 8 }; // REFINE: the still screen sent again, sharper
@@ -78,6 +78,14 @@ export function parseAudio(data, view = new DataView(data)) {
   return { codec: view.getUint8(1), seq: view.getUint32(4, true), timeUs: Number(view.getBigInt64(8, true)), data: new Uint8Array(data, 16) };
 }
 
+/** `0x06` timed cursor (watch stream): [0x06][u8 flags: 1 visible][u16 0][u32 shape id][i32 x][i32 y][i64 host µs]. */
+export function parseCursorTimed(view) {
+  return {
+    visible: (view.getUint8(1) & 1) !== 0, shapeId: view.getUint32(4, true), x: view.getInt32(8, true), y: view.getInt32(12, true),
+    us: Number(view.getBigInt64(16, true)),
+  };
+}
+
 /** Puts `0x01` video fragments back together: push() returns the whole frame once its last fragment is in. */
 export class FrameAssembler {
   constructor(now = () => performance.now()) {
@@ -95,7 +103,7 @@ export class FrameAssembler {
     if (h.flags & VF.FIRST) {
       a = this.frame = {
         frameId: h.frameId, epoch: h.epoch, buf: new Uint8Array(h.total), received: 0, key: (h.flags & VF.KEY) !== 0,
-        captureUs: h.captureUs, encodeMs: h.encodeMs, firstAt: this.now(),
+        refine: (h.flags & VF.REFINE) !== 0, captureUs: h.captureUs, encodeMs: h.encodeMs, firstAt: this.now(),
       };
     }
     if (!a || a.frameId !== h.frameId) return null; // missed the first fragment (shouldn't happen on TCP)
@@ -103,7 +111,12 @@ export class FrameAssembler {
     a.received += payload.length;
     if (!(h.flags & VF.LAST)) return null;
     this.frame = null;
-    return { frameId: a.frameId, epoch: a.epoch, key: a.key, data: a.buf, captureUs: a.captureUs, encodeMs: a.encodeMs, receiveMs: this.now() - a.firstAt };
+    const now = this.now();
+    // `at`: when it was whole, in absolute ms (the same in the page and its workers: the watch clock's time).
+    return {
+      frameId: a.frameId, epoch: a.epoch, key: a.key, refine: a.refine, data: a.buf, captureUs: a.captureUs, encodeMs: a.encodeMs,
+      receiveMs: now - a.firstAt, at: (globalThis.performance?.timeOrigin ?? 0) + now,
+    };
   }
 }
 

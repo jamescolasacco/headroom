@@ -14,6 +14,11 @@
 // worker they stay there until Mute (switching back and forth could reorder them); priority off from the start
 // decodes on the main thread exactly as before.
 //
+// A watch stream (docs/PROTOCOL.md section 7: configure({ watch: true })) is near live and in step with its picture:
+// the worklet says which host moment its speaker plays, and this turns that into a 'clock' event { offsetMs, playing,
+// at } (a host moment `us` is heard at absolute time us / 1000 + offsetMs; absolute = performance.timeOrigin + now)
+// for the picture to follow. setExtra() passes on the delay the picture needs on top of the sound's own.
+//
 // Test hook, inert unless enabled: set globalThis.__headroomAudioTest = true (or { bundle: true } to load the
 // one-file worklet) before unlock(). The worklet then keeps running hashes of what arrived and what played, published
 // with its stats every 0.5 s as globalThis.__headroomAudioState (and this.testState).
@@ -45,6 +50,8 @@ export class AudioPlayer extends EventTarget {
       return ok;
     });
     this.priority = false;
+    this.watch = false;
+    this.extraMs = 0;
     this.quality = 'compressed';
     this.mode = 'opus';
     /** The worklet's latest numbers (see Playout.stats()); a 'stats' event carries each. */
@@ -65,16 +72,30 @@ export class AudioPlayer extends EventTarget {
    * What to play: { priority, quality: 'lossless' | 'compressed', mode: 'pcm24' | 'opus' }. Quality and mode are
    * what the session asks the computer for; each packet's codec decides the decoding.
    */
-  configure({ priority, quality, mode } = {}) {
+  configure({ priority, quality, mode, watch } = {}) {
     if (quality) this.quality = quality;
     if (mode) this.mode = mode;
+    if (watch !== undefined && !!watch !== this.watch) {
+      this.watch = !!watch;
+      if (!this.watch) this.extraMs = 0;
+      this.node?.port.postMessage({ type: 'config', priority: this.priority, watch: this.watch });
+      if (!this.watch) this.dispatchEvent(new CustomEvent('clock', { detail: null }));
+    }
     if (priority === undefined || !!priority === this.priority) return;
     this.priority = !!priority;
     if (this.feed) this.feed.trim = this.priority ? OPUS_LOOKAHEAD : 0; // (fresh decoders from now on)
     if (this.socketRouted) this.source.audioTrim(this.priority ? OPUS_LOOKAHEAD : 0);
     if (!this.node) return;
-    this.node.port.postMessage({ type: 'config', priority: this.priority });
+    this.node.port.postMessage({ type: 'config', priority: this.priority, watch: this.watch });
     if (this.priority) this._startWorker();
+  }
+
+  /** A watch stream's picture needs this much more delay than the sound's own (ms; taken in the sound's silences). */
+  setExtra(ms) {
+    const v = Math.round(ms || 0);
+    if (v === this.extraMs) return;
+    this.extraMs = v;
+    this.node?.port.postMessage({ type: 'extra', ms: v });
   }
 
   /** Call synchronously from a user gesture. */
@@ -102,7 +123,8 @@ export class AudioPlayer extends EventTarget {
     if (ctx !== this.ctx) return;
     this.node = node;
     node.port.onmessage = e => this._fromWorklet(e.data);
-    node.port.postMessage({ type: 'config', priority: this.priority }); // configure() may have come meanwhile
+    node.port.postMessage({ type: 'config', priority: this.priority, watch: this.watch }); // configure() may have come meanwhile
+    if (this.extraMs) node.port.postMessage({ type: 'extra', ms: this.extraMs });
     this.gain = ctx.createGain();
     this.gain.gain.value = this.enabled ? 1 : 0;
     node.connect(this.gain).connect(ctx.destination);
@@ -193,7 +215,30 @@ export class AudioPlayer extends EventTarget {
     } else if (m.type === 'hello') {
       if (this.socketRouted) { this._socketHello = true; clearTimeout(this._socketTimer); }
       this._workerHello?.();
+    } else if (m.type === 'clock') {
+      this._clock(m);
     }
+  }
+
+  /**
+   * The worklet: at output frame `frame`, host moment `hostUs` plays next. The context's output timestamp says which
+   * frame the speaker is playing now (so its latency, Bluetooth too where the browser knows it, counts); without it,
+   * the context's time less its latency.
+   */
+  _clock(m) {
+    const ctx = this.ctx;
+    if (!this.watch || !ctx || !this.enabled) return;
+    const now = performance.now(), rate = ctx.sampleRate;
+    let heard;
+    try {
+      const ts = ctx.getOutputTimestamp?.();
+      if (ts && ts.contextTime > 0 && ts.performanceTime > 0) heard = ts.contextTime + (now - ts.performanceTime) / 1000;
+    } catch { }
+    if (heard === undefined) heard = ctx.currentTime - (ctx.outputLatency || ctx.baseLatency || 0);
+    const hostUs = m.hostUs + (m.playing ? (heard * rate - m.frame) * 1e6 / rate : 0);
+    const at = performance.timeOrigin + now;
+    this.clock = { offsetMs: at - hostUs / 1000, playing: m.playing, at };
+    this.dispatchEvent(new CustomEvent('clock', { detail: this.clock }));
   }
 
   /** Opus decoding in a worker that talks to the worklet directly; used once both ends say it works. */
@@ -245,6 +290,7 @@ export class AudioPlayer extends EventTarget {
     this.enabled = on;
     if (this.gain) this.gain.gain.value = on ? 1 : 0;
     if (!on) this.node?.port.postMessage({ type: 'flush' });
+    if (!on && this.clock) { this.clock = null; this.dispatchEvent(new CustomEvent('clock', { detail: null })); }
   }
 
   /** One audio packet from connection.js: { codec, seq, timeUs, data }. */
@@ -289,6 +335,7 @@ export class AudioPlayer extends EventTarget {
     this.gain = null;
     this.ready = null;
     this.stats = null;
+    if (this.clock) { this.clock = null; this.dispatchEvent(new CustomEvent('clock', { detail: null })); } // the picture goes on alone
     try {
       if (navigator.audioSession) navigator.audioSession.type = 'auto';
     } catch { }

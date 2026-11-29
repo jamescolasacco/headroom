@@ -6,6 +6,14 @@
 //  * a decoder can accept a config yet never output (old iOS / some GPUs): watchdog -> prefer-software;
 //  * Chrome reclaims idle decoders in background tabs (QuotaExceededError): recreate + ask for an IDR;
 //  * if decode falls behind, reset and resync on a fresh keyframe instead of building latency.
+//
+// A watch stream (docs/PROTOCOL.md section 7, setWatch) is played on the watch clock instead of at once: chunks wait
+// as they came (encoded, cheap) and are decoded just before their moment, because decoded frames can't be held for
+// long (the decoder's pool). Then the newest picture that's due is shown; older ones that were due too are closed.
+import { WatchClock } from '../watch-clock.js';
+
+/** Absolute milliseconds: the same clock in the page and its workers (what frames' `at` is). */
+const abs = () => performance.timeOrigin + performance.now();
 
 /**
  * The decoder's 'config' message from the host's `video-config` (its `description` is base64). optimizeForLatency is
@@ -40,14 +48,44 @@ export class DecoderCore {
     // (Not 0: a worker's clock starts when the worker does, and its first request would look like a repeat.)
     this.keyRequestAt = -Infinity;
     this.ctx = null;
-    this.stats = { decoded: 0, dropped: 0, decodeMsSum: 0, errors: 0 };
+    this.stats = { decoded: 0, dropped: 0, skipped: 0, decodeMsSum: 0, errors: 0 };
     this.statsTimer = setInterval(() => this.flushStats(), 500);
+    this.watch = null;   // the watch stream's clock (setWatch)
+    this.pending = [];   // watch: chunks waiting for their time to be decoded
+    this.ready = [];     // watch: decoded frames waiting for their moment
+    this.pumpTimer = 0;
+    this.watchSaidAt = 0;
+  }
+
+  /** A watch stream (true) or the live one (false: everything waiting is decoded now; the newest picture shows). */
+  setWatch(on) {
+    if (!!on === !!this.watch) return;
+    if (on) {
+      this.watch = new WatchClock();
+      return;
+    }
+    clearTimeout(this.pumpTimer);
+    this.pumpTimer = 0;
+    this.watch = null;
+    const ready = this.ready.splice(0), last = ready.pop();
+    for (const f of ready) f.close();
+    if (last) this._show(last);
+    for (const m of this.pending.splice(0)) this._feed(m);
+    this.post({ type: 'watch', on: false });
+  }
+
+  /** The sound's clock (watch-clock.js setAudio): what the speaker plays now. Null: no sound. */
+  setAudioClock(clock) {
+    if (!this.watch) return;
+    this.watch.setAudio(clock);
+    this._pump();
   }
 
   configure(cfg) {
     // cfg: { epoch, codec, description(ArrayBuffer), width, height, optimizeForLatency }
     this.config = cfg;
     this.epoch = cfg.epoch;
+    if (this.watch) this.watch.startedAt = null; // a new stream's first seconds (a whole picture) don't count
     this.hwPref = cfg.hardwareAcceleration || this.hwPref;
     if (this.sink.kind === 'canvas') {
       const c = this.sink.canvas;
@@ -65,6 +103,7 @@ export class DecoderCore {
       try { this.decoder.close(); } catch { }
     }
     this.inFlight.clear();
+    for (const f of this.ready.splice(0)) f.close();
     this.needKey = true;
     const cfg = this.config;
     const dc = {
@@ -92,7 +131,18 @@ export class DecoderCore {
   }
 
   decode(m) {
-    // m: { epoch, frameId, key, data(ArrayBuffer), ts }
+    // m: { epoch, frameId, key, refine, at (arrival, absolute ms), data(ArrayBuffer), ts (capture, host µs) }
+    if (!this.decoder || this.decoder.state !== 'configured' || m.epoch !== this.epoch) return;
+    if (this.watch) {
+      this.watch.arrival(m.ts, m.at ?? abs(), !!m.refine);
+      this.pending.push(m);
+      this._pump();
+      return;
+    }
+    this._feed(m);
+  }
+
+  _feed(m) {
     if (!this.decoder || this.decoder.state !== 'configured' || m.epoch !== this.epoch) return;
     if (this.needKey && !m.key) {
       this.stats.dropped++;
@@ -133,10 +183,60 @@ export class DecoderCore {
     const meta = this.inFlight.get(frame.timestamp);
     this.inFlight.delete(frame.timestamp);
     if (this.inFlight.size > 32) this.inFlight.clear();
-    if (meta) { this.stats.decodeMsSum += now - meta.t0; }
+    if (meta) { this.stats.decodeMsSum += now - meta.t0; this.watch?.decoded(now - meta.t0); }
     this.stats.decoded++;
     this.post({ type: 'decoded', frameId: meta?.frameId, decodeMs: meta ? now - meta.t0 : 0, w: frame.displayWidth, h: frame.displayHeight });
+    if (this.watch) {
+      this.ready.push(frame);
+      this._pump();
+      return;
+    }
+    this._show(frame);
+  }
 
+  /**
+   * The watch stream's heartbeat: decodes what's due soon (a frame needs the clock's lead to be decoded and on
+   * screen; late ones go at once, a few at a time so the decoder's queue stays short), shows the newest picture that's
+   * due, and comes back for the next.
+   */
+  _pump() {
+    clearTimeout(this.pumpTimer);
+    this.pumpTimer = 0;
+    const w = this.watch;
+    if (!w) return;
+    const now = abs();
+    w.tick(now);
+    const lead = w.leadMs;
+    const room = () => (this.decoder?.decodeQueueSize ?? 0) < 6;
+    while (this.pending.length && room()) {
+      const m = this.pending[0];
+      if (w.dueAt(m.ts, now) - lead > now && this.pending.length < 120) break;
+      this.pending.shift();
+      this._feed(m);
+    }
+    let show = -1;
+    for (let i = 0; i < this.ready.length; i++) if (w.dueAt(this.ready[i].timestamp, now) <= now + 2) show = i;
+    if (show >= 0) {
+      const due = this.ready.splice(0, show + 1), f = due.pop();
+      for (const old of due) { old.close(); this.stats.skipped++; }
+      this._show(f);
+    }
+    // The decoder's pool is small: rather than hold more, the oldest goes on screen early.
+    while (this.ready.length > 3) this._show(this.ready.shift());
+    let next = Infinity;
+    if (this.pending.length) next = room() ? w.dueAt(this.pending[0].ts, now) - lead : now + 4;
+    if (this.ready.length) next = Math.min(next, w.dueAt(this.ready[0].timestamp, now));
+    if (next < Infinity) this.pumpTimer = setTimeout(() => this._pump(), Math.max(1, Math.min(250, next - now)));
+    else this.pumpTimer = setTimeout(() => this._pump(), 250); // (the clock's own easing and its numbers)
+    if (now - this.watchSaidAt >= 250) {
+      this.watchSaidAt = now;
+      this.post({ type: 'watch', on: true, offsetMs: w.offsetMs(now), shownUs: this.shownUs, shownAt: this.shownAt, ...w.stats(now) });
+    }
+  }
+
+  /** On screen now. */
+  _show(frame) {
+    if (this.watch) { this.shownUs = frame.timestamp; this.shownAt = abs(); } // (the watch stream's numbers)
     if (this.sink.kind === 'vtg') {
       const w = this.sink.writer;
       if (w.desiredSize !== null && w.desiredSize <= 0) {
@@ -180,15 +280,19 @@ export class DecoderCore {
   flushStats() {
     const s = this.stats;
     this.post({
-      type: 'stats', decoded: s.decoded, dropped: s.dropped, errors: s.errors,
+      type: 'stats', decoded: s.decoded, dropped: s.dropped, skipped: s.skipped, errors: s.errors,
       decodeMs: s.decoded ? s.decodeMsSum / s.decoded : 0, queue: this.decoder?.decodeQueueSize || 0, hw: this.hwPref,
     });
-    this.stats = { decoded: 0, dropped: 0, decodeMsSum: 0, errors: s.errors };
+    this.stats = { decoded: 0, dropped: 0, skipped: 0, decodeMsSum: 0, errors: s.errors };
   }
 
   close() {
     clearInterval(this.statsTimer);
     clearTimeout(this.retryTimer);
+    clearTimeout(this.pumpTimer);
+    this.watch = null;
+    this.pending = [];
+    for (const f of this.ready.splice(0)) f.close();
     this.config = null;
     this.inFlight.clear();
     try { this.decoder?.close(); } catch { }

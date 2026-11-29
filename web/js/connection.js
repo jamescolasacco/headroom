@@ -8,7 +8,7 @@
 // the same (WebKit measured: a 500 ms main-thread stall silences a worker's socket for as long; both read in their
 // source: docs/research/worker-networking-threads.md), so there the socket stays here, as it always was.
 // globalThis.__headroomSocketWorker = true / false overrides the choice (tests).
-import { H2C, FrameAssembler, frameAck, parseAudio } from './protocol.js';
+import { H2C, FrameAssembler, frameAck, parseAudio, parseCursorTimed } from './protocol.js';
 import { deviceLabel, platformId, isChromium } from './platform.js';
 
 // An accepted guest can come back after a drop for 2 minutes from when the computer notices it
@@ -421,6 +421,9 @@ export class Connection extends EventTarget {
       case H2C.AUDIO:
         this.emit('audio', parseAudio(data, view));
         break;
+      case H2C.CURSOR_TIMED:
+        if (data.byteLength >= 24) this.emit('cursor-timed', parseCursorTimed(view));
+        break;
     }
   }
 
@@ -494,7 +497,7 @@ export class Connection extends EventTarget {
   _onFrame(m) {
     this.emit('video-frame', {
       frameId: m.frameId, epoch: m.epoch, key: m.key, data: m.data || null, captureUs: m.captureUs,
-      encodeMs: m.encodeMs, receiveMs: m.receiveMs, arrivedAt: performance.now(),
+      encodeMs: m.encodeMs, receiveMs: m.receiveMs, refine: m.refine, at: m.at, arrivedAt: performance.now(),
     });
   }
 }

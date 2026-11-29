@@ -472,6 +472,19 @@ public final class WebSocketTransport: ChannelInboundHandler {
     /// Frames handed to the transport whose last fragment hasn't reached the socket yet.
     public var videoQueued: Int { lock.lock(); defer { lock.unlock() }; return videoQueuedCount }
 
+    /// A watch stream catching up (WatchFlow): when the oldest frame not yet started was captured before `beforeUs`
+    /// (or always, nil), every frame not yet started goes, and their ids come back (the one being sent finishes).
+    /// The next frame must be a keyframe: the ones dropped were references.
+    public func dropUnsentVideo(capturedBeforeUs: Int64?) -> [UInt32] {
+        lock.lock(); defer { lock.unlock() }
+        guard let first = video.first else { return [] }
+        if let t = capturedBeforeUs, first.captureTimeUs >= t { return [] }
+        let ids = video.map(\.frameId)
+        video.removeAll()
+        videoQueuedCount = max(0, videoQueuedCount - ids.count)
+        return ids
+    }
+
     public func close(code: WebSocketErrorCode = .normalClosure, reason: String = "") {
         guard let loop else { return }
         loop.execute { [weak self] in

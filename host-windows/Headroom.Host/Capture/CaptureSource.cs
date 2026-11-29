@@ -76,6 +76,13 @@ public sealed class CaptureSource : IDisposable
     public GpuDevice? Gpu { get; private set; }
     public long FrameVersion => Interlocked.Read(ref _frameVersion);
     private long _frameVersion;
+    /// <summary>
+    /// When the screen first looked like the latest picture: DXGI's present time, a QueryPerformanceCounter value, as
+    /// Stopwatch timestamps are (the sound's capture times are on the same counter). Read it with <see cref="FrameVersion"/>
+    /// inside <see cref="WithLatest"/>, so the two belong to the picture converted.
+    /// </summary>
+    public long FrameCapturedTicks => Interlocked.Read(ref _frameCapturedTicks);
+    private long _frameCapturedTicks;
     /// <summary>Bumped whenever the shared texture is recreated (size/format/device change).</summary>
     public long Generation => Interlocked.Read(ref _generation);
     private long _generation;
@@ -215,7 +222,7 @@ public sealed class CaptureSource : IDisposable
                     if (info.LastPresentTime != 0 && resource != null)
                     {
                         using var tex = resource.QueryInterface<ID3D11Texture2D>();
-                        newImage = CopyToShared(tex);
+                        newImage = CopyToShared(tex, (long)info.LastPresentTime);
                     }
                     if (info.LastMouseUpdateTime != 0) UpdateCursorPosition(info.PointerPosition.Visible);
                     if (info.PointerShapeBufferSize > 0) ReadPointerShape(info.PointerShapeBufferSize);
@@ -414,7 +421,7 @@ public sealed class CaptureSource : IDisposable
         Interlocked.Increment(ref _generation);
     }
 
-    private bool CopyToShared(ID3D11Texture2D src)
+    private bool CopyToShared(ID3D11Texture2D src, long presentTicks)
     {
         var d = src.Description;
         EnsureShared(d.Width, d.Height);
@@ -422,7 +429,8 @@ public sealed class CaptureSource : IDisposable
         try
         {
             _capContext!.CopyResource(_capShared, src);
-            // In the same hold as the picture, so a consumer (WithLatest) reads the version of what it converts.
+            // In the same hold as the picture, so a consumer (WithLatest) reads the version (and time) of what it converts.
+            Interlocked.Exchange(ref _frameCapturedTicks, presentTicks != 0 ? presentTicks : System.Diagnostics.Stopwatch.GetTimestamp());
             Interlocked.Increment(ref _frameVersion);
         }
         finally { _capMutex!.ReleaseSync(0); }
@@ -445,6 +453,7 @@ public sealed class CaptureSource : IDisposable
         {
             using var view = _capDevice!.CreateRenderTargetView(_capShared!);
             _capContext!.ClearRenderTargetView(view, new Vortice.Mathematics.Color4(0f, 0f, 0f, 1f));
+            Interlocked.Exchange(ref _frameCapturedTicks, System.Diagnostics.Stopwatch.GetTimestamp());
             Interlocked.Increment(ref _frameVersion);
         }
         finally { _capMutex!.ReleaseSync(0); }

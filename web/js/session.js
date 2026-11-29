@@ -36,6 +36,8 @@ export class Session {
     this.monitorId = this.prefs.monitor || null;
     // Until the computer says what this session may do (welcome), offer nothing beyond watching.
     this.permissions = { input: false, clipboard: false, files: false, audio: false };
+    this.watchHost = false; // the computer can send a watch stream (its welcome says so)
+    this.watching = false;  // and this session gets one: it can't control (docs/PROTOCOL.md section 7)
     this.hostStats = null;
     this.videoConfig = null;
     this.lastFrameAt = 0;
@@ -239,7 +241,7 @@ export class Session {
    * Settings. PCM needs no decoder, so it's also what a browser without WebCodecs' Opus decoder asks for.
    */
   _audioRequest() {
-    const priority = !!this.prefs.audioPriority;
+    const priority = !!this.watching || !!this.prefs.audioPriority; // a watch stream's sound is never dropped
     const opus = this.audio.opusSupported !== false;
     const lossless = !opus || (priority && this.prefs.audioQuality === 'lossless');
     return { mode: lossless ? 'pcm24' : 'opus', priority };
@@ -312,12 +314,16 @@ export class Session {
       else this.permissions = w.permissions || this.permissions;
       this.touchPinch = w.touchPinch === true;
       this.elevated = w.elevated;
+      // A computer that can send a watch stream is asked for one; it sends it whenever this session can't control.
+      this.watchHost = w.watch >= 1;
+      if (this.watchHost) c.sendJson({ t: 'watch', on: true });
       this.hostInfo = w.host;
       if (w.host?.os && w.host.os !== this.host.os) { this.host.os = w.host.os; touchHost(this.host.id, { os: w.host.os }); }
       this.keyboard.setProfile(this.prefs.keyboardProfile, this.hostOs);
       this.extraKeys.setHost(this.hostOs);
       this.typing.setHost(this.hostOs);
       if (!this.monitors.some(m => m.id === this.monitorId)) this.monitorId = (this.monitors.find(m => m.primary) || this.monitors[0])?.id;
+      this._updateWatch();
       this.sendStart();
       this.toolbar.refresh();
       // A guest's first welcome: they let you in. Say so, and what they can do about it.
@@ -348,7 +354,13 @@ export class Session {
       this.frameStats.encodeMs = f.encodeMs;
       this.presenter.frame(f);
     });
-    c.addEventListener('cursor-shape', e => this.cursor.setShape(e.detail));
+    // (On a watch stream a shape shows when a timed report names it: its moment may still be ahead.)
+    c.addEventListener('cursor-shape', e => this.cursor.setShape(e.detail, !this.watching));
+    c.addEventListener('cursor-timed', e => {
+      (this._cursorQueue ??= []).push(e.detail);
+      if (this._cursorQueue.length > 600) this._cursorQueue.splice(0, this._cursorQueue.length - 600);
+      this._applyCursor(!this.watching);
+    });
     c.addEventListener('cursor-pos', e => {
       const p = e.detail;
       // While a finger here moves the pointer, the computer's reports lag a round trip behind: drawing them
@@ -489,6 +501,7 @@ export class Session {
       if (this.extraKeysPinned) this.extraKeys?.show();
       toast('You can control the screen now.', 4000);
     }
+    this._updateWatch();
     this.toolbar?.refresh();
   }
 
@@ -568,6 +581,52 @@ export class Session {
       this.conn.sendJson({ t: 'keyframe' });
     });
     this.presenter.addEventListener('decoded', e => { this.frameStats.decodeMs = e.detail.decodeMs; });
+    // A watch stream: the picture's clock (its offset times the pointer; what it needs more of, the sound gives).
+    this.presenter.addEventListener('watch', e => {
+      if (!e.detail.on) return;
+      this.audio.setExtra?.(e.detail.extraMs || 0);
+      this._applyCursor();
+    });
+    this.audio.addEventListener('clock', e => this.presenter.setAudioClock(e.detail));
+  }
+
+  /**
+   * A watch stream (docs/PROTOCOL.md section 7): this session can't control, and the computer can send one. Then
+   * picture, sound and pointer play in sync a little behind live; with control, at once. Says so to the computer the
+   * first time (the computer decides by the same two things: asked, and no control).
+   */
+  _updateWatch() {
+    const watching = !!this.watchHost && !this.permissions.input;
+    if (watching === this.watching) return;
+    this.watching = watching;
+    this.presenter.setWatch(watching);
+    this.audio.configure?.({ watch: watching });
+    if (!watching) this._applyCursor(true); // what was waiting shows now
+    this._audioSettingsChanged(); // a watch stream's sound always comes first (priority)
+    this.toolbar?.refresh();
+  }
+
+  /** The pointer on a watch stream: each report when the picture of its moment is on screen (`flush`: now). */
+  _applyCursor(flush = false) {
+    const q = this._cursorQueue;
+    if (!q?.length) return;
+    const off = this.presenter.watchState?.offsetMs;
+    const now = performance.timeOrigin + performance.now();
+    let last = -1;
+    for (let i = 0; i < q.length; i++) {
+      if (flush || !Number.isFinite(off) || q[i].us / 1000 + off <= now) last = i; else break;
+    }
+    if (last >= 0) {
+      const p = q[last];
+      q.splice(0, last + 1);
+      this.cursor.showShape(p.shapeId);
+      this.cursor.setPosition(p.x, p.y, p.visible);
+      const v = this.viewport;
+      if (v.srcW) this.touch.remoteCursor(p.x / v.srcW, p.y / v.srcH);
+    }
+    if (q.length && !this._cursorRaf) {
+      this._cursorRaf = requestAnimationFrame(() => { this._cursorRaf = 0; this._applyCursor(); });
+    }
   }
 
   // ------------------------------------------------------------------ lifecycle

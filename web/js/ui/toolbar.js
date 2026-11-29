@@ -483,13 +483,17 @@ export class Toolbar {
         ], p.audioQuality === 'lossless' ? 'lossless' : 'compressed', v => s.setPref('audioQuality', v)));
         const status = h('p', { class: 'muted small sound-status' });
         const show = () => {
-          quality.hidden = !p.audioPriority;
+          quality.hidden = !p.audioPriority && !s.watching;
           status.hidden = !s.audioOn;
           status.textContent = s.soundStatus();
         };
-        el.append(row('Audio priority', segmented([
-          { value: false, label: 'Off' }, { value: true, label: 'On' },
-        ], !!p.audioPriority, v => { s.setPref('audioPriority', v); show(); })), quality, status);
+        // Watching only, the sound always comes first (it plays in step with the picture): no switch for it.
+        if (!s.watching) {
+          el.append(row('Audio priority', segmented([
+            { value: false, label: 'Off' }, { value: true, label: 'On' },
+          ], !!p.audioPriority, v => { s.setPref('audioPriority', v); show(); })));
+        }
+        el.append(quality, status);
         show();
         const timer = setInterval(show, 500);
         signal.addEventListener('abort', () => clearInterval(timer));
