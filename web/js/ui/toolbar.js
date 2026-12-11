@@ -457,6 +457,9 @@ export class Toolbar {
         el.append(row('Touch input', segmented([
           { value: 'trackpad', label: 'Trackpad' }, { value: 'touch', label: 'Direct touch' },
         ], s.inputMode, v => s.setPref('inputMode', v))));
+        el.append(row('Long press', segmented([
+          { value: 'right', label: 'Right-click' }, { value: 'left', label: 'Hold left button' },
+        ], p.longPress ?? 'right', v => s.setPref('longPress', v))));
       }
       el.append(row('Pinch to zoom', segmented([
         { value: 'auto', label: 'Auto' }, { value: 'remote', label: 'App zoom' },
@@ -506,10 +509,13 @@ export class Toolbar {
       advanced(row('Resolution', segmented([
         { value: 'auto', label: 'Auto' }, { value: 'native', label: 'Native' }, { value: '1440', label: '1440p' }, { value: '1080', label: '1080p' }, { value: '720', label: '720p' },
       ], p.resolution === 'device' ? 'auto' : p.resolution, v => s.setPref('resolution', v))));
-      if (isTouchPrimary) {
+      if (isTouchPrimary || isIPad) {
         el.append(row('Scrolling', segmented([
           { value: true, label: 'Natural' }, { value: false, label: 'Traditional' },
         ], p.naturalScroll !== false, v => s.setPref('naturalScroll', v))));
+        el.append(row('Scroll motion', segmented([
+          { value: false, label: 'Smooth' }, { value: true, label: 'Wheel steps' },
+        ], s.steppedScroll, v => s.setPref('wheelSteps', v))));
         el.append(row('Pointer speed', segmented([
           { value: 0.7, label: 'Slow' }, { value: 1, label: 'Normal' }, { value: 1.4, label: 'Fast' }, { value: 2, label: 'Faster' },
         ], p.pointerSpeed, v => s.setPref('pointerSpeed', v))));

@@ -18,6 +18,7 @@ internal sealed class DesktopInputTest : Form
     [DllImport("user32.dll")] private static extern bool GetTouchInputInfo(nint handle, int count, [Out] Touch[] contacts, int size);
     [DllImport("user32.dll")] private static extern bool CloseTouchInputHandle(nint handle);
     [DllImport("user32.dll")] private static extern nint GetForegroundWindow();
+    [DllImport("user32.dll")] private static extern nint WindowFromPoint(Point point);
 
     private readonly Dictionary<uint, int> _start = new(), _last = new();
     private readonly HashSet<uint> _up = new();
@@ -92,6 +93,36 @@ internal sealed class DesktopInputTest : Form
             Console.WriteLine("Windows app received drag endpoints, Ctrl+wheel at cursor, and two spreading and released touch contacts");
         }
         finally { pinch.End(true); }
+        await CheckTitleBarDrag(input, ctx);
+    }
+
+    private async Task CheckTitleBarDrag(InputInjector input, InputContext ctx)
+    {
+        var origin = Location;
+        var grab = PointToScreen(new Point(ClientSize.Width / 2, -SystemInformation.CaptionHeight / 2));
+        if (GetForegroundWindow() != Handle || WindowFromPoint(grab) != Handle)
+            throw new Exception("The title bar of the test window is not under the drag start");
+
+        // The window's UI thread can enter Windows' modal move loop on the press.
+        // Deliver the complete physical mouse sequence independently of that thread.
+        await Task.Run(async () =>
+        {
+            input.MoveTo(grab.X, grab.Y);
+            input.Button(ctx, 0, true);
+            try
+            {
+                for (int i = 1; i <= 8; i++)
+                {
+                    await Task.Delay(20);
+                    input.MoveTo(grab.X + i * 6, grab.Y + i * 3);
+                }
+            }
+            finally { input.Button(ctx, 0, false); }
+        });
+        for (int i = 0; i < 50 && Location == origin; i++) await Task.Delay(20);
+        if (WindowState != FormWindowState.Normal || Location.X - origin.X < 20 || Location.Y <= origin.Y)
+            throw new Exception($"Title bar did not drag the window from {origin}: {Location}, {WindowState}");
+        Console.WriteLine("Windows moved the test window by its title bar");
     }
 
     protected override void WndProc(ref Message msg)

@@ -7,6 +7,50 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { once } from 'node:events';
+import { touchFixture } from './touch-fixture.mjs';
+
+// Replay the viewer's mouse packets into real text fields. An extra mouseup at the source
+// collapses the selection before Chromium can start its native text drag.
+async function checkTextDrop(call, evaluate, mode) {
+  await evaluate(`document.body.innerHTML = '<textarea id="source">keep carry end</textarea><textarea id="destination"></textarea>';
+    document.head.insertAdjacentHTML('beforeend', '<style>textarea{position:absolute;box-sizing:border-box;font:20px/28px monospace;padding:0;border:0;left:20px;top:36px;width:240px;height:40px}#destination{left:260px;top:90px;width:415px;height:250px}</style>');
+    document.getElementById('source').focus();
+    document.getElementById('source').setSelectionRange(5, 10)`);
+
+  const cleanup = [];
+  const f = touchFixture({ after: fn => cleanup.push(fn) }, {
+    mode, srcW: 720, srcH: 400, scale: 1, ox: 0, oy: 0, cursorAt: [110 / 720, 50 / 400],
+  });
+  try {
+    f.tap(110, 50);
+    f.advance(120);
+    const distance = mode === 'trackpad' ? 0.44 : 1; // account for trackpad acceleration
+    f.slide(110, 50, 240 * distance, 96 * distance, { steps: 24, pause: 90 });
+  } finally {
+    for (const fn of cleanup.reverse()) fn();
+  }
+  let x, y, down = false;
+  for (const { p } of f.sent) {
+    let type;
+    if (p[0] === 'at') {
+      x = p[1] * 720; y = p[2] * 400;
+      type = 'mouseMoved';
+    } else {
+      assert.equal(p[0], 'button');
+      assert.equal(p[1], 0);
+      down = !!p[2];
+      type = down ? 'mousePressed' : 'mouseReleased';
+    }
+    await call('Input.dispatchMouseEvent', {
+      type, x, y, buttons: down ? 1 : 0, button: down || type === 'mouseReleased' ? 'left' : 'none',
+      clickCount: type === 'mouseMoved' ? 0 : 1,
+    });
+    await delay(16);
+  }
+  assert.deepEqual(await evaluate("[document.getElementById('source').value, document.getElementById('destination').value]"),
+    ['keep  end', 'carry'], mode + ' moved the selected text into the other field');
+  console.log(mode, 'moved selected text between two fields');
+}
 
 const page = `<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
 <style>body {margin:0} #layer {width:100vw;height:100vh;touch-action:none}</style><div id="layer"></div>
@@ -86,6 +130,8 @@ try {
     assert.equal(await evaluate('visualViewport.scale'), 1);
     console.log('Browser pinch', scaleFactor, 'delivered', steps, 'remote zoom steps');
   }
+  await checkTextDrop(call, evaluate, 'trackpad');
+  await checkTextDrop(call, evaluate, 'touch');
   ws.close();
   chrome.kill(); await exited;
 } finally {

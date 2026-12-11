@@ -8,7 +8,8 @@
 //                                              hold, then drag is the same)
 //   two-finger tap, or tap and hold            right-click
 //   two-finger tap, then touch and drag        right-click drag ("double-tap and hold with two fingers, then drag")
-//   two-finger slide (held first or not)       mouse wheel, with momentum
+//   two-finger slide (held first or not)       mouse wheel, with momentum in smooth mode
+//   stationary long press                     optional left-button hold until lift (both modes)
 //   pinch                                      zoom the view (it follows the pointer)
 //   three-finger slide / tap                   pan the view / keyboard
 //
@@ -16,28 +17,21 @@
 //   tap  left-click there     tap and hold  right-click     drag  left-click drag (pans the view instead when
 //   zoomed in); the tap-and-hold-then-drag gestures above work too, where the fingers are.
 //
-// A tap's click goes out the moment the finger lifts: nothing waits to see what comes next. So in "double-tap and
-// hold, then drag" the drag's press comes right after a click on the same spot, which the computer would count as
-// a double click (a window zooms instead of following): the press starts a few points along the drag instead.
-// Taps the computer counts as a double or triple click (by its own rule: see MULTI_CLICK_MS) keep the button down
-// for TAP_AGAIN_MS: a touch by then that drags carries that press on, so tap tap, then drag selects word by word and
-// tap tap tap, then drag paragraph by paragraph, as with a mouse.
+// A tap presses at the pointer. A nearby second contact can continue the same press through a drag.
+// Releasing in between can collapse a text selection. A second press on a title bar can maximize it.
 import * as P from '../protocol.js';
 
 const SLOP = 9;              // px before a touch counts as movement
+const SCROLL_SLOP = 6;       // parallel travel of two contacts is less ambiguous than one finger moving
+const SECOND_FINGER_MS = 72; // allow a second finger to land before committing a short direct-touch drag
 const TAP_MS = 280;
 const HOLD_MS = 450;
 // A touch this soon after a tap carries it on: dragging makes it a click-drag, or after taps the computer counted
 // as a double or triple click, a double- or triple-click drag. (150 ms was too quick for real double taps.)
 const TAP_AGAIN_MS = 350;
-// The computer counts a click this soon after the last one, and this near it, as that one's double (then triple)
-// click: Macs and Windows do by default (the Mac host counts within 5 points; Windows, a few pixels). Touch mode makes
-// a tap this soon after another, and within DOUBLE_TAP_PX of it, land where that one did, as a finger never lands on
-// the same spot twice.
-const MULTI_CLICK_MS = 500, MULTI_CLICK_PT = 5;
-const DOUBLE_TAP_PX = 36;
-// A drag's press this soon after a click of the same button, and nearer to it than this many of the computer's
-// points, starts that far from it instead (see the top): past a Mac's 5 points and Windows' 2 pixels for a double-click.
+// Direct-touch taps close together reuse the first location to tolerate fingertip jitter.
+const MULTI_CLICK_MS = 500, DOUBLE_TAP_PX = 36;
+// A two-finger tap opens the context menu immediately. Its separate right-button drag avoids a double right-click.
 const CLICK_APART_MS = 1000, CLICK_APART_PT = 6;
 const SCROLL_K = 2.2;        // wheel units per CSS px of finger travel
 // Trackpad mode: how far the pointer moves for a finger movement on screen. Gentle acceleration: slow movements
@@ -54,8 +48,7 @@ export class TouchInput {
     this.g = null;                   // current gesture state
     this.lastTap = null;             // { t, x, y }: when and where (on the screen here) the last tap was
     this.lastTap2 = null;            // the same for the last two-finger tap
-    this.held = null;                // a double tap's click, its release waiting TAP_AGAIN_MS: { tx, ty, timer }
-    this.lastPress = null;           // the last press sent: { b (button), t, nx, ny, n (its click count) }
+    this.held = null;                // a tap's press waiting for a drag: { tx, ty, timer }
     this.cursor = { nx: 0.5, ny: 0.5 };
     this.sentCursor = null;          // the pointer position the computer last got from here
     this.cursorLocalAt = 0;
@@ -64,6 +57,12 @@ export class TouchInput {
     this.inertia = 0;
     this.h = {
       down: e => this._down(e), move: e => this._move(e), up: e => this._up(e), cancel: e => this._cancel(e),
+      otherInput: e => {
+        if (!this.held || this.touches.size) return;
+        if (e.pointerType === 'touch' && (e.type !== 'pointerdown' || e.target === this.ctx.layer)) return;
+        this._letGo();
+        this.lastTap = null;
+      },
       touchstart: e => { if (e.target === this.ctx.layer) e.preventDefault(); },
     };
   }
@@ -76,20 +75,32 @@ export class TouchInput {
 
   attach() {
     const l = this.ctx.layer;
+    // A physical pointer, key, or toolbar action should see a completed tap before it takes over.
+    const doc = l.ownerDocument ?? l;
+    for (const type of ['pointerdown', 'pointermove', 'wheel', 'keydown']) {
+      doc.addEventListener(type, this.h.otherInput, true);
+    }
     l.addEventListener('pointerdown', this.h.down);
     l.addEventListener('pointermove', this.h.move);
     l.addEventListener('pointerup', this.h.up);
     l.addEventListener('pointercancel', this.h.cancel);
+    l.addEventListener('lostpointercapture', this.h.cancel);
     // Kills iOS double-tap zoom, the magnifier loupe and synthetic mouse events on the canvas.
     l.addEventListener('touchstart', this.h.touchstart, { passive: false });
   }
 
   detach() {
     const l = this.ctx.layer;
+    // A physical pointer, key, or toolbar action should see a completed tap before it takes over.
+    const doc = l.ownerDocument ?? l;
+    for (const type of ['pointerdown', 'pointermove', 'wheel', 'keydown']) {
+      doc.removeEventListener(type, this.h.otherInput, true);
+    }
     l.removeEventListener('pointerdown', this.h.down);
     l.removeEventListener('pointermove', this.h.move);
     l.removeEventListener('pointerup', this.h.up);
     l.removeEventListener('pointercancel', this.h.cancel);
+    l.removeEventListener('lostpointercapture', this.h.cancel);
     l.removeEventListener('touchstart', this.h.touchstart);
     this.releaseAll();
   }
@@ -131,41 +142,26 @@ export class TouchInput {
   }
 
   _button(b, down) {
+    if (down === (b === 0 ? this.buttonDown : this.rightDown)) return;
+    if (down && !this.ctx.inputAllowed()) return;
     if (down) {
       // The press goes where the pointer is shown. Trackpad mode adopts the computer's reports of it (someone there
       // moved the mouse, an app moved it), which a Mac host doesn't count as moves of ours: it would press where
       // our last move left it.
       const s = this.sentCursor;
       if (!s || s.nx !== this.cursor.nx || s.ny !== this.cursor.ny) this._sendCursor();
+      this.ctx.keyboard?.prepareClick();
       this.ctx.mods?.pressForClick(); this.ctx.onPress?.();
     }
     this._send(P.mouseButton(b, down));
     if (b === 0) this.buttonDown = down;
     if (b === 2) this.rightDown = down;
-    if (down) {
-      const now = performance.now();
-      this.lastPress = { b, t: now, nx: this.cursor.nx, ny: this.cursor.ny, n: b === 0 ? this._clickCount(now) : 1 };
-    }
     if (!down) this.ctx.mods?.releaseAfterClick();
   }
 
-  /** What the computer will count a left press now, at the pointer, as: 1, or 2 and 3 for a double and triple click. */
-  _clickCount(now) {
-    const p = this.lastPress, v = this.ctx.viewport;
-    if (!p || p.b !== 0 || now - p.t > MULTI_CLICK_MS || !v.srcW) return 1;
-    const r = MULTI_CLICK_PT * Math.max(1, this.ctx.screenScale?.() || 1); // in the computer's pixels
-    const d = Math.hypot((this.cursor.nx - p.nx) * v.srcW, (this.cursor.ny - p.ny) * v.srcH);
-    return d < r ? Math.min(3, p.n + 1) : 1;
-  }
-
-  /**
-   * Presses button b to start a drag that heads (dx, dy). A click of it went out right here a moment ago? The
-   * computer would count this press as its double-click, so the pointer first moves along the drag until it's
-   * CLICK_APART_PT from that click (as the drag would take it there anyway).
-   */
-  _pressToDrag(now, dx, dy, b = 0) {
-    const p = this.lastPress, v = this.ctx.viewport, len = Math.hypot(dx, dy);
-    if (p && p.b === b && v.srcW && len && now - p.t < CLICK_APART_MS) {
+  _pressRightDrag(now, dx, dy) {
+    const p = this.lastTap2, v = this.ctx.viewport, len = Math.hypot(dx, dy);
+    if (p && v.srcW && len && now - p.t < CLICK_APART_MS) {
       const r = CLICK_APART_PT * Math.max(1, this.ctx.screenScale?.() || 1); // in the computer's pixels
       const ox = (this.cursor.nx - p.nx) * v.srcW, oy = (this.cursor.ny - p.ny) * v.srcH;
       if (Math.hypot(ox, oy) < r) {
@@ -175,7 +171,7 @@ export class TouchInput {
         this._moveTo(this.cursor.nx + ux * s / v.srcW, this.cursor.ny + uy * s / v.srcH);
       }
     }
-    this._button(b, true);
+    this._button(2, true);
   }
 
   _click(b, x, y, kind) {
@@ -184,20 +180,9 @@ export class TouchInput {
     this.ctx.ripple(x, y, kind);
   }
 
-  /**
-   * A tap's left click (shown at x, y; the finger was at tx, ty). One the computer will count as a double or triple
-   * click keeps the button down for TAP_AGAIN_MS (see _holdClick); any other goes out whole, at once.
-   */
-  _tapClick(now, x, y, tx, ty) {
-    if (this._clickCount(now) > 1) this._holdClick(x, y, tx, ty);
-    else this._click(0, x, y, 'left');
-  }
-
-  /**
-   * A left click whose release waits TAP_AGAIN_MS: a touch near (tx, ty) by then that drags carries the press on,
-   * so the computer sees a double- or triple-click drag.
-   */
+  /** Leave the release pending so another contact can drag from this exact press. */
   _holdClick(x, y, tx, ty) {
+    if (!this.ctx.inputAllowed()) return;
     this._button(0, true);
     this.ctx.ripple(x, y, 'left');
     this.held = { tx, ty, timer: setTimeout(() => this._letGo(), TAP_AGAIN_MS) };
@@ -221,8 +206,9 @@ export class TouchInput {
     g.speed = g.speed == null ? speed : g.speed * 0.6 + speed * 0.4;
     const ramp = Math.min(1, Math.max(0, (g.speed - ACCEL_FROM) / (ACCEL_TO - ACCEL_FROM)));
     const accel = ACCEL_MIN + (ACCEL_MAX - ACCEL_MIN) * ramp;
-    const k = (this.ctx.prefs().pointerSpeed || 1) * accel / (v.encW * v.scale);
-    this._moveTo(this.cursor.nx + dx * k, this.cursor.ny + dy * k);
+    if (!v.encW || !v.encH || !v.scale) return;
+    const k = (this.ctx.prefs().pointerSpeed || 1) * accel / v.scale;
+    this._moveTo(this.cursor.nx + dx * k / v.encW, this.cursor.ny + dy * k / v.encH);
   }
 
   _cursorClient() {
@@ -265,29 +251,37 @@ export class TouchInput {
       // Seed the trackpad cursor from the host's real position.
       if (this.mode === 'trackpad' && now - this.cursorLocalAt > 400 && !this.buttonDown) {
         const n = this.ctx.cursor.normalized;
-        if (n.nx || n.ny) this.cursor = n;
+        if (Number.isFinite(n.nx) && Number.isFinite(n.ny)) this.cursor = n;
       }
-      // Right after a tap, a touch near it carries the tap on (see TAP_AGAIN_MS). After a double tap its click is
-      // still down: this touch decides whether it drags on (a double-click drag) or lets go.
+      // A nearby contact takes ownership of the release, even if it pauses before dragging.
       const near = this.mode === 'trackpad' ? 120 : DOUBLE_TAP_PX;
       let holding = false;
       if (this.held) {
         if (Math.hypot(e.clientX - this.held.tx, e.clientY - this.held.ty) < near) { clearTimeout(this.held.timer); holding = true; }
         else this._letGo();
       }
-      const armedDrag = holding || (!!this.lastTap && now - this.lastTap.t < TAP_AGAIN_MS
-        && Math.hypot(e.clientX - this.lastTap.x, e.clientY - this.lastTap.y) < near);
-      this.g = { kind: 'pending', fingers: 1, start: now, armedDrag, holding, moved: false, holdFired: false, lastX: e.clientX, lastY: e.clientY };
+      this.g = { kind: 'pending', fingers: 1, start: now, holding, moved: false, holdFired: false };
       this.g.holdTimer = setTimeout(() => this._hold(), HOLD_MS);
     } else if (this.g) {
       clearTimeout(this.g.holdTimer);
-      this._letGo(); // a double tap, then two fingers: the double click was all
+      clearTimeout(this.g.dragTimer);
+      this._letGo(); // finish a pending click before handling multiple contacts
       if (this.g.kind === 'drag' || this.g.kind === 'holddrag') {
         // A second finger during a drag: finish the drag first.
         if (this.buttonDown) this._button(0, false);
       }
+      if (this.touches.size === 3 && ['scroll', 'rightdrag', 'pinch'].includes(this.g.kind)) {
+        if (this.rightDown) this._button(2, false);
+        if (this.g.kind === 'pinch') this.ctx.endPinch(true);
+        if (this.g.modified) { this.ctx.mods.releaseAfterClick(); this.g.modified = false; }
+        this.g.kind = 'pan3';
+        this.g.moved = true;
+      }
       this.g.fingers = Math.max(this.g.fingers, this.touches.size);
       const c = this._centroid();
+      for (const p of this.touches.values()) { p.mx = p.x; p.my = p.y; }
+      this.g.singleMoveAt = null;
+      this.g.samples = [];
       if (this.g.kind !== 'pinch' && this.g.kind !== 'scroll' && this.g.kind !== 'pan3' && this.g.kind !== 'rightdrag') {
         if (this.g.kind !== 'multi-pending') {
           // Where the fingers came down; two of them again right after a two-finger tap: moving them is a
@@ -311,6 +305,19 @@ export class TouchInput {
     if (!g || g.kind !== 'pending' || g.moved || this.touches.size !== 1) return;
     g.holdFired = true;
     const t = [...this.touches.values()][0];
+    if (this.ctx.prefs().longPress === 'left' && this.ctx.inputAllowed()) {
+      g.kind = 'holddrag';
+      g.holdOrigin = { x: t.x, y: t.y };
+      g.moved = true; // a second finger must not turn the hold into a two-finger tap
+      if (g.holding) this.held = null;
+      else {
+        if (this.mode === 'touch') {
+          const r = this.ctx.viewport.toRemote(t.sx, t.sy);
+          this._moveTo(r.nx, r.ny);
+        }
+        this._button(0, true);
+      }
+    }
     this.ctx.ripple(t.x, t.y, 'hold');
     navigator.vibrate?.(8);
   }
@@ -320,9 +327,13 @@ export class TouchInput {
     const t = this.touches.get(e.pointerId);
     if (!t || !this.g) return;
     e.preventDefault();
+    this._moveContact(t, e.clientX, e.clientY);
+  }
+
+  _moveContact(t, x, y, commit = false) {
     const now = performance.now();
     const px = t.x, py = t.y;
-    t.x = e.clientX; t.y = e.clientY;
+    t.x = x; t.y = y;
     const g = this.g;
     const v = this.ctx.viewport;
 
@@ -342,26 +353,37 @@ export class TouchInput {
     }
 
     if (this.touches.size === 1 && (g.kind === 'pending' || g.kind === 'move' || g.kind === 'drag' || g.kind === 'holddrag' || g.kind === 'pan')) {
-      const dx = t.x - px, dy = t.y - py;
+      let dx = t.x - px, dy = t.y - py;
+      if (g.holdOrigin) {
+        dx = t.x - g.holdOrigin.x; dy = t.y - g.holdOrigin.y;
+        if (Math.hypot(dx, dy) < SLOP) return;
+        g.holdOrigin = null;
+      }
       if (g.kind === 'pending') {
         if (Math.hypot(t.x - t.sx, t.y - t.sy) < SLOP) return;
+        dx = t.x - t.sx; dy = t.y - t.sy;
         clearTimeout(g.holdTimer);
         g.moved = true;
-        if (g.holdFired || g.armedDrag) {
-          g.kind = 'holddrag'; // hold, then drag; or double-tap (triple-tap) and hold, then drag
-          if (this.mode === 'touch') { const r = v.toRemote(t.sx, t.sy); this._moveTo(r.nx, r.ny); }
-          // After a double tap its click is still down: dragging that on is the double-click drag.
-          if (g.holding) this.held = null;
-          else this._pressToDrag(now, t.x - t.sx, t.y - t.sy);
-        } else if (this.mode === 'trackpad') {
+        if (!commit && this.mode === 'touch' && !g.holding && !v.zoomed &&
+            now - g.start < SECOND_FINGER_MS && Math.hypot(dx, dy) < 3 * SLOP) {
+          g.dragTimer ??= setTimeout(() => this._moveContact(t, t.x, t.y, true), SECOND_FINGER_MS - (now - g.start));
+          return;
+        }
+        clearTimeout(g.dragTimer);
+        if (g.holding) {
+          this.held = null; // the drag owns the existing press until lift or cancellation
+          g.kind = 'holddrag';
+        } else if (!g.holdFired && this.mode === 'trackpad') {
           g.kind = 'move';
-        } else if (v.zoomed) {
+        } else if (!g.holdFired && v.zoomed) {
           g.kind = 'pan';
         } else {
           g.kind = 'drag';
-          const r = v.toRemote(t.sx, t.sy);
-          this._moveTo(r.nx, r.ny);
-          this._pressToDrag(now, t.x - t.sx, t.y - t.sy);
+          if (this.mode === 'touch') {
+            const r = v.toRemote(t.sx, t.sy);
+            this._moveTo(r.nx, r.ny);
+          }
+          this._button(0, true);
         }
       }
       if (g.kind === 'pan') { v.panBy(dx, dy); return; }
@@ -379,7 +401,7 @@ export class TouchInput {
     }
   }
 
-  _multiMove(g) {
+  _multiMove(g, lifting = false) {
     const now = performance.now(), v = this.ctx.viewport;
     const c = this._centroid(), spread = this._spread();
     const dcx = c.x - g.cx, dcy = c.y - g.cy;
@@ -388,19 +410,45 @@ export class TouchInput {
       // the centre seems to shift by half a pinch. Decide only once one kind of movement clearly leads.
       const moved = Math.hypot(dcx, dcy);
       const pinchDelta = Math.abs(spread - g.spread0);
-      if (this.touches.size === 2 && pinchDelta > Math.max(6, Math.min(18, g.spread0 * 0.1)) && pinchDelta > moved) g.kind = 'pinch';
-      else if (moved > SLOP * 2 && moved > pinchDelta * 1.2) g.kind = this.touches.size >= 3 ? 'pan3' : g.armedRight ? 'rightdrag' : 'scroll';
+      let together = true;
+      if (this.touches.size === 2) {
+        const [a, b] = this.touches.values();
+        const ax = a.x - a.mx, ay = a.y - a.my, bx = b.x - b.mx, by = b.y - b.my;
+        const ta = Math.hypot(ax, ay), tb = Math.hypot(bx, by);
+        together = Math.min(ta, tb) >= 3 && ax * bx + ay * by > 0;
+        // A fingertip can roll as it lifts from an otherwise stationary two-finger tap.
+        if (Math.min(ta, tb) < 3 && Math.max(ta, tb) <= 14) return;
+        if (Math.max(ta, tb) > SLOP) g.moved = true;
+        // The OS can deliver one finger a frame before the other. Give its partner two frames
+        // to catch up before locking a one-moving-finger gesture into a pinch.
+        if (Math.min(ta, tb) < 3) {
+          g.singleMoveAt ??= now;
+          if (!lifting && now - g.singleMoveAt < 32) return;
+        }
+      }
+      if (this.touches.size === 2 && pinchDelta > Math.max(12, Math.min(24, g.spread0 * 0.12)) && pinchDelta > moved * 1.4) g.kind = 'pinch';
+      else if (together && moved > (this.touches.size === 2 ? SCROLL_SLOP : SLOP * 2) && moved > pinchDelta * 1.2) g.kind = this.touches.size >= 3 ? 'pan3' : g.armedRight ? 'rightdrag' : 'scroll';
       else return;
       g.pinchSpread = g.spread0; g.pinchX = g.cx; g.pinchY = g.cy; // what the picture shows so far
-      if (g.kind === 'scroll' && this.mode === 'touch') {
-        const r = v.toRemote(g.cx, g.cy);
-        this._moveTo(r.nx, r.ny);
+      if (g.kind === 'scroll') {
+        if (this.mode === 'touch') {
+          const r = v.toRemote(g.cx, g.cy);
+          this._moveTo(r.nx, r.ny);
+        } else this._sendCursor();
+        this.scrollAccX = this.scrollAccY = 0;
+        g.axis = Math.abs(dcx) > 2.5 * Math.abs(dcy) ? 'x' : Math.abs(dcy) > 2.5 * Math.abs(dcx) ? 'y' : null;
+        g.sentStep = false;
+        this.lastTap = this.lastTap2 = null;
+        g.stepped = this.ctx.steppedScroll?.() ?? false;
+        g.modified = this.ctx.inputAllowed() && !!this.ctx.mods?.hasActive();
+        if (this.ctx.inputAllowed()) this.ctx.keyboard?.prepareClick();
+        if (g.modified) this.ctx.mods.pressForClick();
       }
       if (g.kind === 'rightdrag') {
         // Two-finger double-tap and hold, then drag: the right button goes down where the pointer is (touch
         // mode: where the fingers came down), a few points along the drag from the right-click just before.
         if (this.mode === 'touch') { const r = v.toRemote(g.cx, g.cy); this._moveTo(r.nx, r.ny); }
-        this._pressToDrag(now, dcx, dcy, 2);
+        this._pressRightDrag(now, dcx, dcy);
         g.cx = c.x; g.cy = c.y; g.lastMoveT = now;
         return;
       }
@@ -410,7 +458,7 @@ export class TouchInput {
     } else if (g.kind === 'pan3') {
       v.panBy(dcx, dcy);
     } else if (g.kind === 'scroll') {
-      this._scroll(dcx, dcy);
+      this._scroll(dcx, dcy, g);
       // Velocity over a ~80 ms window of centroid samples: each finger reports separately (often
       // <1 ms apart), so per-event deltas would give absurd speeds and a huge fling.
       (g.samples ||= []).push({ t: now, x: c.x, y: c.y });
@@ -429,18 +477,35 @@ export class TouchInput {
     g.pinchSpread = spread; g.pinchX = c.x; g.pinchY = c.y;
   }
 
-  _scroll(dx, dy) {
+  _scroll(dx, dy, g) {
+    if (g?.axis === 'x') dy = 0;
+    if (g?.axis === 'y') dx = 0;
     const natural = this.ctx.prefs().naturalScroll !== false;
     const s = natural ? 1 : -1;
     // A zoomed-out phone view shows the desktop small, so a finger-length swipe should cover more;
     // sqrt keeps it from becoming twitchy.
-    const k = SCROLL_K * Math.min(3, Math.max(1, Math.sqrt(1 / Math.max(0.05, this.ctx.viewport.scale))));
+    const v = this.ctx.viewport;
+    const k = SCROLL_K * Math.min(3, Math.max(1, Math.sqrt(v.srcW / (v.encW * v.scale) || 1)));
     this.scrollAccX = (this.scrollAccX || 0) + -dx * k * s;
     this.scrollAccY = (this.scrollAccY || 0) + dy * k * s;
-    const sx = Math.trunc(this.scrollAccX), sy = Math.trunc(this.scrollAccY);
+    const unit = g?.stepped ? 120 : 1;
+    if (g?.stepped && !g.sentStep && Math.max(Math.abs(this.scrollAccX), Math.abs(this.scrollAccY)) < unit) {
+      // Give a recognized short swipe one notch while the fingers are still moving.
+      if (Math.abs(this.scrollAccX) > Math.abs(this.scrollAccY)) this.scrollAccX = Math.sign(this.scrollAccX) * unit;
+      else this.scrollAccY = Math.sign(this.scrollAccY) * unit;
+    }
+    const sx = Math.trunc(this.scrollAccX / unit) * unit, sy = Math.trunc(this.scrollAccY / unit) * unit;
     if (!sx && !sy) return;
     this.scrollAccX -= sx; this.scrollAccY -= sy;
-    this._send(P.wheel(sx, sy));
+    if (g?.stepped) {
+      // Some applications count each message as one detent, even if its magnitude is larger.
+      for (let x = sx, y = sy; x || y;) {
+        const wx = Math.sign(x) * unit, wy = Math.sign(y) * unit;
+        this._send(P.wheel(wx, wy, true));
+        x -= wx; y -= wy;
+      }
+      g.sentStep = true;
+    } else this._send(P.wheel(sx, sy));
   }
 
   _up(e) {
@@ -449,14 +514,22 @@ export class TouchInput {
     if (!t) return;
     e.preventDefault();
     // Pointerup can carry movement that was never delivered as a separate pointermove.
-    if (t.x !== e.clientX || t.y !== e.clientY) this._move(e);
     const g = this.g;
-    if (g?.multiFrame && this.touches.size >= 2) {
+    if (g && (t.x !== e.clientX || t.y !== e.clientY || (g.kind === 'pending' && g.dragTimer))) {
+      this._moveContact(t, e.clientX, e.clientY, true);
+    }
+    if (this.touches.size >= 2 && (g?.multiFrame || g?.kind === 'multi-pending')) {
       cancelAnimationFrame(g.multiFrame);
       g.multiFrame = 0;
-      this._multiMove(g);
+      this._multiMove(g, true);
     }
     this.touches.delete(e.pointerId);
+    if (g?.kind === 'pan3' && this.touches.size < 3) g.kind = 'multi-done';
+    if (g?.kind === 'scroll' && this.touches.size < 2) {
+      this._endScroll(g);
+      g.kind = 'multi-done';
+      g.moved = true;
+    }
     if (g?.kind === 'pinch' && this.touches.size < 2) this.ctx.endPinch();
     if (!g) return;
     if (this.touches.size > 0) {
@@ -467,14 +540,15 @@ export class TouchInput {
       return;
     }
     clearTimeout(g.holdTimer);
+    clearTimeout(g.dragTimer);
     const now = performance.now();
     const dur = now - g.start;
     this.g = null;
 
     switch (g.kind) {
       case 'pending': {
-        if (g.holdFired && g.armedDrag) {
-          // A tap, then a hold that never dragged: the tap's click was all (a double tap's: it lets go now).
+        if (g.holdFired && g.holding) {
+          // A tap followed by a stationary hold releases the same button.
           this._letGo();
           this.lastTap = null;
           return;
@@ -487,18 +561,18 @@ export class TouchInput {
           this.lastTap = null;
           return;
         }
-        if (dur > TAP_MS + 200 || (g.armedDrag && dur > TAP_MS)) {
+        if (g.moved || dur > TAP_MS + 200 || (g.holding && dur > TAP_MS)) {
           // A tap, then a touch held a moment that never dragged: the tap's click was all, not a slow double click.
           this._letGo();
           this.lastTap = null;
           return;
         }
-        // A tap: a click (a double or triple click holds its press a moment: see _tapClick).
+        // A stationary second tap finishes the first click before starting the second.
         this._letGo();
         this.lastTap2 = null;
         if (this.mode === 'trackpad') {
           const p = this._cursorClient();
-          this._tapClick(now, p.x, p.y, t.sx, t.sy);
+          this._holdClick(p.x, p.y, t.sx, t.sy);
           this.lastTap = { t: now, x: t.sx, y: t.sy };
         } else {
           // Direct: a second tap near the first reuses its position so double-clicks register.
@@ -508,7 +582,7 @@ export class TouchInput {
           }
           const r = this.ctx.viewport.toRemote(x, y);
           this._moveTo(r.nx, r.ny);
-          this._tapClick(now, x, y, x, y);
+          this._holdClick(x, y, x, y);
           this.lastTap = { t: now, x, y };
         }
         return;
@@ -523,7 +597,7 @@ export class TouchInput {
             const p = this.mode === 'trackpad' ? this._cursorClient() : c;
             this._click(2, p.x, p.y, 'right');
             this.lastTap = null;
-            this.lastTap2 = { t: now, x: c.x, y: c.y }; // two fingers again right after: a right-click drag
+            this.lastTap2 = { t: now, x: c.x, y: c.y, ...this.cursor }; // two fingers again right after: a right-click drag
             return;
           } else if (g.fingers >= 3) {
             this.ctx.toggleKeyboard();
@@ -541,18 +615,24 @@ export class TouchInput {
         if (this.rightDown) this._button(2, false);
         this.lastTap2 = null;
         return;
-      case 'scroll': {
-        // Only fling if the fingers were still moving when lifted.
-        const fresh = g.samples?.length && now - g.samples[g.samples.length - 1].t < 60;
-        if (fresh) this._startInertia(Math.max(-4, Math.min(4, g.vx || 0)), Math.max(-4, Math.min(4, g.vy || 0)));
-        return;
-      }
       default:
         return;
     }
   }
 
-  _startInertia(vx, vy) {
+  _endScroll(g) {
+    if (g.modified) {
+      this.ctx.mods.releaseAfterClick();
+      g.modified = false;
+      return;
+    }
+    const fresh = g.samples?.length && performance.now() - g.samples[g.samples.length - 1].t < 60;
+    if (fresh && !g.stepped) this._startInertia(g);
+  }
+
+  _startInertia(g) {
+    let vx = g.axis === 'y' ? 0 : Math.max(-4, Math.min(4, g.vx || 0));
+    let vy = g.axis === 'x' ? 0 : Math.max(-4, Math.min(4, g.vy || 0));
     if (Math.hypot(vx, vy) < 0.15) return;
     let last = performance.now();
     const step = () => {
@@ -574,12 +654,14 @@ export class TouchInput {
   }
 
   releaseAll() {
+    if (this.g?.modified) this.ctx.mods.releaseAfterClick();
     if (this.g?.kind === 'pinch') this.ctx.endPinch(true);
     if (this.g) {
       clearTimeout(this.g.holdTimer);
+      clearTimeout(this.g.dragTimer);
       if (this.g.multiFrame) cancelAnimationFrame(this.g.multiFrame);
     }
-    this.g = this.lastTap = this.lastTap2 = this.lastPress = this.sentCursor = null;
+    this.g = this.lastTap = this.lastTap2 = this.sentCursor = null;
     this.scrollAccX = this.scrollAccY = 0;
     if (this.held) { clearTimeout(this.held.timer); this.held = null; }
     if (this.buttonDown) this._button(0, false);

@@ -161,9 +161,11 @@ export class Session {
     });
 
     this.touch = new TouchInput({
+      keyboard: this.keyboard,
       conn: this.conn, viewport: this.viewport, cursor: this.cursor, layer, mods: this.mods, onUserGesture, inputAllowed,
       pinch: (...args) => this.mouse.pinch(...args),
       endPinch: cancel => this.mouse.endPinch(cancel),
+      steppedScroll: () => this.steppedScroll,
       ripple: (x, y, kind) => this._ripple(x, y, kind),
       toggleKeyboard: () => this.toggleKeyboard(),
       onPress: () => this.typing.reset(), // a tap's click puts the cursor somewhere else
@@ -212,6 +214,7 @@ export class Session {
   /** 'windows' | 'macos': from the host's welcome, else what the account says. */
   get hostOs() { return this.hostInfo?.os || this.host.os || 'windows'; }
   get macHost() { return this.hostOs === 'macos'; }
+  get steppedScroll() { return this.prefs.wheelSteps ?? !this.macHost; }
 
   get inputMode() {
     const m = this.prefs.inputMode;
@@ -573,6 +576,7 @@ export class Session {
   // ------------------------------------------------------------------ lifecycle
 
   _releaseInput() {
+    this.extraKeys?.cancelHold();
     this.mouse?.releaseAll();
     this.touch?.releaseAll();
     this.keyboard?.releaseAll();
@@ -581,7 +585,10 @@ export class Session {
   }
 
   _wireLifecycle() {
-    window.addEventListener('blur', () => this.touch.releaseAll(), { signal: this.life.signal });
+    window.addEventListener('blur', () => {
+      this.touch.releaseAll();
+      this.extraKeys.cancelHold();
+    }, { signal: this.life.signal });
     this._onVis = () => {
       if (document.visibilityState === 'hidden') {
         // The keyboard goes with the page; if the phone brings it back, typing picks up again (softkbd).

@@ -11,7 +11,23 @@ globalThis.matchMedia = () => ({ matches: false, addEventListener() {} });
 globalThis.window = Object.assign(new EventTarget(), { isSecureContext: true });
 globalThis.document = Object.assign(new EventTarget(), { body: {}, activeElement: null });
 const { KeyboardInput } = await import('../web/js/input/keyboard.js');
-const { StickyModifiers } = await import('../web/js/ui/extrakeys.js');
+const { StickyModifiers, ExtraKeysBar } = await import('../web/js/ui/extrakeys.js');
+
+test('a held keys-bar arrow keeps Shift through repeat and hiding the bar stops all repeat input', t => {
+  const f = fixture(t);
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  const bar = Object.assign(Object.create(ExtraKeysBar.prototype), { keyboard: f.kb, mods: f.kb.ctx.mods, el: {} });
+  bar.mods.tap('ShiftLeft');
+  bar._down({ code: 'ArrowRight', repeat: true }, { pointerId: 1, clientX: 10, clientY: 15 });
+  t.mock.timers.tick(380);
+  assert.equal(f.take(), '+ShiftLeft +ArrowRight -ArrowRight');
+  t.mock.timers.tick(55);
+  assert.equal(f.take(), '+ArrowRight -ArrowRight');
+  bar.hide();
+  assert.equal(f.take(), '-ShiftLeft');
+  t.mock.timers.tick(1500);
+  assert.equal(f.take(), '');
+});
 
 function fixture(t, hostOs = 'windows') {
   const sent = [], json = [], pushed = [], hotkeys = [], control = { allowed: true };
