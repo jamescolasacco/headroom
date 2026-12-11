@@ -1,5 +1,11 @@
 Remote desktop for your own computers, and quick help with a code: **Headroom Server** on the computer you want to reach; **Headroom Viewer**, any browser, or an iPhone/iPad on the device you use.
 
+## New in 0.4.15
+
+- **Drag windows and selected text from your phone.** Point at a title bar or an existing selection, tap once, then touch again and drag. Lift to drop. The left button stays down at the original grab point, including when you pause before moving.
+- **Two-finger scrolling.** Short swipes register more reliably when one finger lands or lifts a little before the other. In session settings, choose **Scroll motion → Wheel steps** for individual wheel notches in apps such as Ableton Live. Windows hosts default to wheel steps and Macs default to smooth scrolling.
+- **Button holds.** Choose **Long press → Hold left button** to keep a control pressed until you lift. Small finger movements are tolerated. Repeating keys stop when you hide the keys bar or the session loses focus.
+
 ## New in 0.4.14: usernames
 
 - **Usernames.** Every account now has a unique username and a picture. In a session, everyone sees who joins and leaves, as "robin (robin@example.com) joined", and Headroom Server's window, notifications and Stop bar use the same names. Existing accounts get a username made from their email. You can change yours under Account → Username with your password, once every 30 days (a name Headroom picked can be changed right away). No two accounts can have the same name, even a look-alike: 0 and o, or rn and m, count as the same.
