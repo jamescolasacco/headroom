@@ -193,9 +193,10 @@ export class Session {
     await this.presenter.start();
     if (this.disposed) return;
     this.presenter.receiveFrom(this.conn); // (the socket's worker, if it has one, feeds the video worker itself)
-    this.keyboard.attach();
     this.mouse.attach();
+    // Finish a pending tap before KeyboardInput handles and stops a physical keydown.
     this.touch.attach();
+    this.keyboard.attach();
     if (!isTouchPrimary) sink.focus({ preventScroll: true });
     this._overlay('Connecting…', this.host.support ? '' : this.host.name, true);
     // Headroom Viewer for Windows: its keyboard hook captures Win/Alt+Tab/PrtScn while a session is up. (The Mac

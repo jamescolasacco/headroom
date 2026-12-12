@@ -49,6 +49,7 @@ export class StickyModifiers extends EventTarget {
   /** After a non-modifier key/click: release everything we pressed; one-shots disarm. */
   consume(code) {
     if (code && /^(Shift|Control|Alt|Meta|OS)/.test(code)) return;
+    this.lastTap = null; // a key or click between taps breaks a modifier double-tap
     if (!this.state.size && !this.pressed.size) return;
     for (const c of this.pressed) this.keyboard.send(c, false);
     this.pressed.clear();

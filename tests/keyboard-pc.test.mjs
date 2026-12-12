@@ -29,6 +29,19 @@ test('a held keys-bar arrow keeps Shift through repeat and hiding the bar stops 
   assert.equal(f.take(), '');
 });
 
+test('using Shift between two taps keeps the next Shift one-shot', t => {
+  const f = fixture(t);
+  const mods = f.kb.ctx.mods;
+  mods.tap('ShiftLeft');
+  assert.equal(f.keys('+ArrowRight', '-ArrowRight'), '+ShiftLeft +ArrowRight -ShiftLeft -ArrowRight');
+  mods.tap('ShiftLeft');
+  assert.equal(f.keys('+ArrowRight', '-ArrowRight'), '+ShiftLeft +ArrowRight -ShiftLeft -ArrowRight');
+  assert.equal(mods.hasActive(), false);
+  mods.tap('ShiftLeft');
+  mods.tap('ShiftLeft');
+  assert.equal(mods.state.get('ShiftLeft'), 'locked');
+});
+
 function fixture(t, hostOs = 'windows') {
   const sent = [], json = [], pushed = [], hotkeys = [], control = { allowed: true };
   const conn = {

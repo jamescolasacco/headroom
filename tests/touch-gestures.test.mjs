@@ -34,6 +34,55 @@ test('a finger rolling on lift preserves a two-finger tap, and a parallel 8 px s
   assert.equal(f.host().wheel.y, 120);
 });
 
+test('one finger reporting a frame early mid-swipe does not start a pinch', t => {
+  const f = touchFixture(t);
+  f.down(1, X - 40, Y); f.down(2, X + 40, Y);
+  f.move(1, X - 36, Y); f.move(2, X + 44, Y); f.frame();
+  f.move(1, X - 5, Y); f.frame();
+  f.advance(12);
+  f.move(2, X + 75, Y); f.frame();
+  f.up(1); f.up(2);
+  assert.ok(f.host().wheel.x < 0);
+  assert.deepEqual(f.local.pinch, []);
+});
+
+test('a short two-finger swipe can arrive as two releases without any moves', t => {
+  for (const mode of ['touch', 'trackpad']) {
+    for (const [dx, dy] of [[0, -8], [20, 0]]) {
+      const f = touchFixture(t, { mode });
+      f.ctx.steppedScroll = () => true;
+      f.down(1, X - 40, Y); f.down(2, X + 40, Y);
+      f.advance(50);
+      f.up(1, X - 40 + dx, Y + dy);
+      f.advance(8);
+      f.up(2, X + 40 + dx, Y + dy);
+      f.advance(700);
+      assert.deepEqual(f.host().presses, []);
+      assert.deepEqual(f.local.pinch, []);
+      assert.deepEqual(f.host().wheel, { x: dx ? -120 : 0, y: dy ? -120 : 0 });
+    }
+  }
+});
+
+test('a lingering finger after a two-finger tap cannot turn it into a swipe', t => {
+  const f = touchFixture(t);
+  f.down(1, X - 40, Y); f.down(2, X + 40, Y);
+  f.up(1, X - 40, Y + 10);
+  f.advance(150);
+  f.up(2, X + 40, Y + 24);
+  assert.deepEqual(f.sent, []);
+  assert.deepEqual(f.local.pinch, []);
+});
+
+test('stepped scrolling counts travel consistently across different event rates', t => {
+  for (const steps of [1, 2, 4, 8, 10, 16, 30, 40]) {
+    const f = touchFixture(t);
+    f.ctx.steppedScroll = () => true;
+    f.two(X, Y, 0, -100, { steps });
+    assert.deepEqual(f.host().wheel, { x: 0, y: -480 }, `${steps} samples`);
+  }
+});
+
 test('a stationary left hold absorbs finger wobble and lift jitter in direct and trackpad modes', t => {
   for (const mode of ['touch', 'trackpad']) {
     const f = touchFixture(t, { mode });
@@ -266,8 +315,20 @@ test('a second tap that begins after the drag window completes two clicks', t =>
   assert.deepEqual(f.host().held, []);
 });
 
+test('a pending click releases before a physical key is handled at the window', t => {
+  const f = touchFixture(t);
+  f.touch.detach();
+  const root = new EventTarget();
+  f.ctx.layer.ownerDocument = Object.assign(new EventTarget(), { defaultView: root });
+  f.touch.attach();
+  root.addEventListener('keydown', () => f.sent.push({ p: ['key', 'KeyA', 1] }), true);
+  f.tap(X, Y);
+  root.dispatchEvent(new Event('keydown'));
+  assert.deepEqual(f.sent.slice(-2).map(e => e.p), [['button', 0, 0], ['key', 'KeyA', 1]]);
+});
+
 test('another input completes a pending tap before it moves the pointer or uses a key', t => {
-  for (const type of ['pointermove', 'pointerdown', 'wheel', 'keydown']) {
+  for (const type of ['pointermove', 'pointerdown', 'wheel', 'keydown', 'beforeinput']) {
     const f = touchFixture(t);
     f.tap(X, Y);
     assert.deepEqual(f.host().held, [0]);
