@@ -24,6 +24,7 @@ import * as P from '../protocol.js';
 const SLOP = 9;              // px before a touch counts as movement
 const SCROLL_SLOP = 6;       // parallel travel of two contacts is less ambiguous than one finger moving
 const SECOND_FINGER_MS = 72; // allow a second finger to land before committing a short direct-touch drag
+const FINGER_SLOP = 3;       // below this, treat an individual contact as stationary
 const PAIRED_LIFT_MS = 64;   // the two final coordinates can arrive in separate pointerup events
 const TAP_MS = 280;
 const HOLD_MS = 450;
@@ -39,6 +40,11 @@ const SCROLL_K = 2.2;        // wheel units per CSS px of finger travel
 // already go 1.5× as far (fine aim shouldn't crawl), quick ones up to 2.6× (to cross the screen), ramping between
 // 0.2 and 1.4 px/ms of finger speed. (The "Pointer speed" setting multiplies both.)
 const ACCEL_MIN = 1.5, ACCEL_MAX = 2.6, ACCEL_FROM = 0.2, ACCEL_TO = 1.4;
+
+function movingTogether(a, b) {
+  const ax = a.x - a.mx, ay = a.y - a.my, bx = b.x - b.mx, by = b.y - b.my;
+  return Math.min(Math.hypot(ax, ay), Math.hypot(bx, by)) >= FINGER_SLOP && ax * bx + ay * by > 0;
+}
 
 export class TouchInput {
   /** @param {object} ctx { conn, viewport, cursor, layer, mods, ripple(x,y,kind), toggleKeyboard(), prefs(), screenScale(), onPress() } */
@@ -338,12 +344,8 @@ export class TouchInput {
     const g = this.g;
     const v = this.ctx.viewport;
 
-    if (this.touches.size === 1 && g.kind === 'multi-pending') {
-      // Save a quick second release for the two-contact decision below. A lingering finger
-      // can cancel a tap, but must never start a new scroll on its own.
-      if (!g.lifted || now - g.lifted.at > PAIRED_LIFT_MS) {
-        if (Math.hypot(t.x - g.cx, t.y - g.cy) > SLOP) g.kind = 'multi-done';
-      }
+    if (this.touches.size === 1 && g.kind === 'multi-pending' && Math.hypot(t.x - g.cx, t.y - g.cy) > SLOP) {
+      g.moved = true; // a lingering finger can cancel a tap
     }
 
     if (g.kind === 'rightdrag') {
@@ -409,7 +411,13 @@ export class TouchInput {
   _multiMove(g) {
     const now = performance.now(), v = this.ctx.viewport;
     const points = [...this.touches.values()];
-    if (g.lifted) points.push(g.lifted);
+    if (g.lifted) {
+      // Only parallel travel can complete a scroll. Pinching ends at the first lift,
+      // so ignore any later change in spacing from the remaining finger alone.
+      const { point, other, at } = g.lifted;
+      if (now - at > PAIRED_LIFT_MS || !movingTogether(point, points[0])) points[0] = other;
+      points.push(point);
+    }
     const c = this._centroid(points), spread = this._spread(points);
     const dcx = c.x - g.cx, dcy = c.y - g.cy;
     if (g.kind === 'multi-pending') {
@@ -422,15 +430,14 @@ export class TouchInput {
       let together = true;
       if (points.length === 2) {
         const [a, b] = points;
-        const ax = a.x - a.mx, ay = a.y - a.my, bx = b.x - b.mx, by = b.y - b.my;
-        const ta = Math.hypot(ax, ay), tb = Math.hypot(bx, by);
-        together = Math.min(ta, tb) >= 3 && ax * bx + ay * by > 0;
+        const ta = Math.hypot(a.x - a.mx, a.y - a.my), tb = Math.hypot(b.x - b.mx, b.y - b.my);
+        together = movingTogether(a, b);
         // A fingertip can roll as it lifts from an otherwise stationary two-finger tap.
-        if (Math.min(ta, tb) < 3 && Math.max(ta, tb) <= 14) return;
+        if (Math.min(ta, tb) < FINGER_SLOP && Math.max(ta, tb) <= 14) return;
         if (Math.max(ta, tb) > SLOP) g.moved = true;
         // Reports can be staggered even after both fingers start sliding. Give the
         // trailing finger two frames to catch up before switching to pinch.
-        if (Math.min(ta, tb) < 3 || (pinching && together)) {
+        if (Math.min(ta, tb) < FINGER_SLOP || (pinching && together)) {
           g.singleMoveAt ??= now;
           if (!g.lifted && now - g.singleMoveAt < 32) return;
         }
@@ -532,7 +539,7 @@ export class TouchInput {
       cancelAnimationFrame(g.multiFrame);
       g.multiFrame = 0;
       this._multiMove(g);
-    } else if (g?.kind === 'multi-pending' && g.lifted && performance.now() - g.lifted.at <= PAIRED_LIFT_MS) {
+    } else if (g?.kind === 'multi-pending' && g.lifted) {
       // Both releases now have coordinates. Use the original centre and spacing once.
       g.cx = g.ox; g.cy = g.oy; g.spread0 = g.lifted.spread;
       this._multiMove(g);
@@ -549,7 +556,8 @@ export class TouchInput {
     if (this.touches.size > 0) {
       // Keep the first lift only while a two-finger gesture is still undecided.
       if (g.kind === 'multi-pending' && g.fingers === 2) {
-        g.lifted = { ...t, at: performance.now(), spread: g.spread0 };
+        const [other] = this.touches.values();
+        g.lifted = { point: t, other: { ...other }, at: performance.now(), spread: g.spread0 };
       }
       // Fingers lifting one by one: recompute the reference for the remaining ones.
       const c = this._centroid();
