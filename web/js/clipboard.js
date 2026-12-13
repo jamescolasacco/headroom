@@ -21,6 +21,7 @@ export class ClipboardSync extends EventTarget {
     this.pending = null;
     this.lastPushed = null;
     this.waiting = null;
+    this.revision = 0;
     this._onFocus = () => this._readLocalIfGranted();
     window.addEventListener('focus', this._onFocus);
     document.addEventListener('visibilitychange', this._onFocus);
@@ -33,9 +34,11 @@ export class ClipboardSync extends EventTarget {
   }
 
   clear() {
+    this.revision++;
     this.remote = '';
     this.pending = null;
     this.lastPushed = null;
+    this.dispatchEvent(new CustomEvent('remote', { detail: '' }));
     if (this.waiting) {
       clearTimeout(this.waiting.timer);
       this.waiting.reject(new Error('clipboard sync ended'));
@@ -46,6 +49,8 @@ export class ClipboardSync extends EventTarget {
   /** Host clipboard changed. */
   onRemote(text) {
     if (!this.allowed()) return;
+    this.revision++;
+    this.pending = null;
     this.lastPushed = null;
     this.remote = text;
     this.dispatchEvent(new CustomEvent('remote', { detail: text }));
@@ -53,6 +58,7 @@ export class ClipboardSync extends EventTarget {
     // has. Writing "" would only wipe it.
     if (this.waiting) {
       clearTimeout(this.waiting.timer);
+      this.waiting.revision = this.revision;
       if (text) this.waiting.resolve(text); else this.waiting.reject(new Error('no text on the other computer'));
       this.waiting = null;
       return;
@@ -62,21 +68,17 @@ export class ClipboardSync extends EventTarget {
 
   _tryWrite(text) {
     this.pending = text;
-    if (!navigator.clipboard?.writeText || !document.hasFocus()) return;
-    navigator.clipboard.writeText(text).then(() => {
-      if (this.pending === text) this.pending = null;
-      this.lastPushed = text;
-    }, () => { /* needs a gesture: flushed by onUserGesture */ });
+    if (document.hasFocus()) this.onUserGesture();
   }
 
   /** Call from keydown/pointerdown handlers (transient user activation). */
-  onUserGesture() {
+  async onUserGesture() {
     if (!this.allowed() || this.pending == null || !navigator.clipboard?.writeText) return;
-    const text = this.pending;
-    navigator.clipboard.writeText(text).then(() => {
-      if (this.pending === text) this.pending = null;
-      this.lastPushed = text;
-    }, () => { });
+    const revision = this.revision;
+    try {
+      await navigator.clipboard.writeText(this.pending);
+      if (revision === this.revision) this.pending = null;
+    } catch { /* try again on a user gesture */ }
   }
 
   /** Cmd/Ctrl+C or X was just pressed (inside the keydown handler). */
@@ -86,20 +88,27 @@ export class ClipboardSync extends EventTarget {
     const p = new Promise((resolve, reject) => {
       this.waiting = { resolve, reject, timer: setTimeout(() => { this.waiting = null; reject(new Error('no clipboard change')); }, 1500) };
     });
+    const request = this.waiting;
+    const data = p.then(t => new Blob([t], { type: 'text/plain' }));
+    data.catch(() => { }); // the browser may reject the write without reading the item
+    const fallback = () => p.then(text => {
+      if (request.revision === this.revision && this.allowed()) this._tryWrite(text);
+    }, () => { });
     try {
-      const item = new ClipboardItem({ 'text/plain': p.then(t => new Blob([t], { type: 'text/plain' })) });
-      navigator.clipboard.write([item]).then(() => { this.pending = null; }, () => { });
-    } catch { /* older engines: fall back to the deferred path */ }
-    p.catch(() => { });
+      const item = new ClipboardItem({ 'text/plain': data });
+      navigator.clipboard.write([item]).catch(fallback);
+    } catch { fallback(); }
   }
 
   /**
    * Local clipboard text to put on the host (from paste events / manual panel). Says what happened: 'sent', 'same' (the
    * host has it already), 'off' (not allowed, or not connected right now) or 'too-large'.
    */
-  pushLocal(text) {
+  pushLocal(text, { force = false } = {}) {
     if (!this.allowed() || text == null) return 'off';
-    if (text === this.lastPushed || text === this.remote) return 'same';
+    this.revision++;
+    this.pending = null; // a tap must never restore text from before this local copy
+    if (!force && text === (this.lastPushed ?? this.remote)) return 'same';
     if (clipTooLarge(text)) return 'too-large';
     this.lastPushed = text;
     this.conn.sendJson({ t: 'clip', text });
@@ -108,11 +117,12 @@ export class ClipboardSync extends EventTarget {
 
   async _readLocalIfGranted() {
     if (!this.allowed() || document.visibilityState !== 'visible' || !navigator.clipboard?.readText || !navigator.permissions) return;
+    const revision = this.revision;
     try {
       const st = await navigator.permissions.query({ name: 'clipboard-read' });
-      if (!this.allowed() || st.state !== 'granted') return; // never prompt on focus
+      if (revision !== this.revision || !this.allowed() || st.state !== 'granted') return; // never prompt on focus
       const text = await navigator.clipboard.readText();
-      if (text) this.pushLocal(text);
+      if (text && revision === this.revision && document.visibilityState === 'visible') this.pushLocal(text);
     } catch { /* Safari has no clipboard-read permission name */ }
   }
 
@@ -122,9 +132,9 @@ export class ClipboardSync extends EventTarget {
    */
   async readLocalExplicit() {
     if (!this.allowed()) throw new Error('clipboard unavailable');
+    const revision = this.revision;
     const text = await navigator.clipboard.readText();
-    if (!this.allowed()) throw new Error('clipboard unavailable');
-    this.lastPushed = null;
-    return { text, status: this.pushLocal(text) };
+    if (revision !== this.revision || !this.allowed()) throw new Error('clipboard unavailable');
+    return { text, status: this.pushLocal(text, { force: true }) };
   }
 }

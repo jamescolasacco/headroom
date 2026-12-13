@@ -138,7 +138,7 @@ export class Toolbar {
     const items = [this.btn(I.close, 'Disconnect', () => s.stop(), { danger: true }),
       h('span', { class: 'tb-screen', title: s.host.name }, h('span', { class: 'face', 'aria-hidden': 'true' }), h('span', { class: 'tb-name' }, s.host.name))];
     // Until the computer lets this session in, there's nothing to use yet but leaving.
-    if (s.conn?.welcome) {
+    if (s.conn?.isOpen) {
       const tools = this.tools();
       const shown = this._compact ? tools.filter(t => t.always) : tools;
       const more = this._compact ? tools.filter(t => !t.always) : [];
@@ -303,7 +303,7 @@ export class Toolbar {
       el.append(h('h3', {}, 'Send to remote'));
       const local = h('textarea', { class: 'local-input', 'aria-label': 'Text to send to the remote clipboard', placeholder: 'Paste or type here…' });
       el.append(h('div', { class: 'row' }, local, h('div', { style: { display: 'flex', gap: '8px', marginTop: '8px', flexWrap: 'wrap' } },
-        h('button', { type: 'button', class: 'primary', onclick: () => { s.clipboard.lastPushed = null; toast(sent[s.clipboard.pushLocal(local.value)]); } }, 'Set remote clipboard'),
+        h('button', { type: 'button', class: 'primary', onclick: () => toast(sent[s.clipboard.pushLocal(local.value, { force: true })]) }, 'Set remote clipboard'),
         h('button', { type: 'button', onclick: () => { s.typeText(local.value); closeSheet(); } }, 'Type it'),
         navigator.clipboard?.readText ? h('button', {
           type: 'button', onclick: async () => {
@@ -320,27 +320,39 @@ export class Toolbar {
   filesSheet(path = '') {
     const s = this.s;
     const state = { path, entries: [], parent: null, error: null };
-    let listEl, pathEl, loads = 0;
+    let listEl, pathEl, upload, loading;
     const load = async p => {
-      const mine = ++loads; // the folder clicked last wins
-      listEl.replaceChildren(h('p', { class: 'muted small', style: { padding: '8px 12px' } }, 'Loading…'));
+      loading?.abort();
+      const request = loading = new AbortController();
+      const timeout = setTimeout(() => request.abort(), 15000);
+      // Keep keyboard focus in the sheet when the focused row is replaced or Upload becomes disabled.
+      if (listEl.contains(document.activeElement) || document.activeElement === upload) {
+        listEl.closest('#sheet').querySelector('.sheet-close').focus({ preventScroll: true });
+      }
+      upload.disabled = true; // the previous folder is no longer the intended destination
+      pathEl.textContent = p || (s.macHost ? 'This Mac' : 'This PC');
+      listEl.replaceChildren(h('p', { class: 'files-note', role: 'status' }, 'Loading…'));
       try {
-        const r = await listFiles(s.host, p);
-        if (mine !== loads) return;
+        const r = await listFiles(s.host, p, request.signal);
+        if (loading !== request) return;
         Object.assign(state, { path: r.path, entries: r.entries, parent: r.parent, error: null });
       } catch (e) {
-        if (mine !== loads) return;
-        state.error = e.message;
-      }
-      render();
+        if (loading !== request) return;
+        state.error = request.signal.aborted ? 'This folder took too long to open.' : e.message;
+      } finally { clearTimeout(timeout); }
+      loading = null;
+      upload.disabled = !!state.error;
+      render(p);
     };
-    const render = () => {
+    const render = attempted => {
       pathEl.textContent = state.path || (s.macHost ? 'This Mac' : 'This PC');
       const rows = [];
-      if (state.error) rows.push(h('p', { class: 'small', style: { color: 'var(--stop-ink)', padding: '8px 12px' } }, state.error));
-      if (state.path) rows.push(sheetItem(h('span', { class: 'file-row' }, svg(I.folderUp, 20), '..', ''), { onClick: () => load(state.parent || '') }));
+      if (state.error) rows.push(h('p', { class: 'files-note', role: 'alert' }, state.error),
+        sheetItem('Try again', { onClick: () => load(attempted) }));
+      if (state.path) rows.push(sheetItem(h('span', { class: 'file-row' }, svg(I.folderUp, 20), 'Up one level'), { onClick: () => load(state.parent || '') }));
+      if (!state.error && !state.entries.length) rows.push(h('p', { class: 'files-note', role: 'status' }, 'This folder is empty.'));
       for (const e of state.entries) {
-        rows.push(sheetItem(h('span', { class: 'file-row' }, svg(e.dir ? I.files : I.file, 20), e.name, ''), {
+        rows.push(sheetItem(h('span', { class: 'file-row' }, svg(e.dir ? I.files : I.file, 20), e.name), {
           sub: e.dir ? '' : fmtBytes(e.size),
           onClick: () => e.dir ? load(e.path) : this.download(e),
         }));
@@ -349,14 +361,23 @@ export class Toolbar {
     };
     this._sheet('Files', (el, signal) => {
       // While it's open, finished uploads show up in it.
-      const view = { reload: () => load(state.path) };
+      const view = { reload: () => { if (!loading) load(state.path); } };
       this._filesView = view;
-      signal.addEventListener('abort', () => { if (this._filesView === view) this._filesView = null; });
+      signal.addEventListener('abort', () => {
+        loading?.abort();
+        loading = null;
+        if (this._filesView === view) this._filesView = null;
+      });
       const input = h('input', { type: 'file', multiple: true, hidden: true });
-      input.addEventListener('change', () => { this.uploadFiles([...input.files], state.path); input.value = ''; });
+      let destination;
+      upload = h('button', { type: 'button', class: 'tb', 'aria-label': 'Upload', onclick: () => {
+        destination = state.path;
+        input.click();
+      } }, svg(I.upload), h('span', {}, 'Upload'));
+      input.addEventListener('change', () => { this.uploadFiles([...input.files], destination); input.value = ''; }, { signal });
       el.append(h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between' } },
         h('h3', {}, 'Files on ' + s.host.name),
-        h('button', { type: 'button', class: 'tb', onclick: () => input.click() }, svg(I.upload), h('span', {}, 'Upload'))), input);
+        upload), input);
       pathEl = h('div', { class: 'files-path' });
       listEl = h('div');
       this.progressEl = h('div', { class: 'progress', hidden: true }, h('div'));

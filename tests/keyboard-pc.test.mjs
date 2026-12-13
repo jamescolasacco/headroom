@@ -93,6 +93,33 @@ function fixture(t, hostOs = 'windows') {
   };
 }
 
+test('a delayed paste cannot jump across a blur, reconnect, or switch to another session', t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const f = fixture(t);
+  for (const kind of ['timeout', 'shortcut', 'menu']) {
+    if (kind !== 'menu') f.keys('+ControlLeft', '+KeyV', '-KeyV', '-ControlLeft');
+    if (kind !== 'timeout') f.paste('old');
+    f.kb.releaseAll();
+    t.mock.timers.tick(200);
+    assert.equal(f.take(), '', kind);
+  }
+  f.paste('new');
+  t.mock.timers.tick(50);
+  assert.equal(f.take(), '+ControlLeft +KeyV -KeyV -ControlLeft');
+});
+
+test('a paste made in view-only mode is not replayed when control returns', t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const f = fixture(t);
+  f.control.allowed = false;
+  f.keys('+ControlLeft', '+KeyV', '-KeyV', '-ControlLeft');
+  f.paste('local only');
+  f.control.allowed = true;
+  t.mock.timers.tick(200);
+  assert.deepEqual(f.pushed, []);
+  assert.equal(f.take(), '');
+});
+
 test('a quick Ctrl+V (V up before the paste goes out) leaves no key down, and the next Ctrl+V pastes too', async t => {
   const f = fixture(t);
   assert.equal(f.kb.profile, 'pc');

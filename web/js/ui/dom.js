@@ -276,7 +276,10 @@ export function openSheet(build, { onClose, label } = {}) {
   sheet.addEventListener('keydown', onKey);
   sheetClose = close;
   // Focus the selected option, else the first control (keyboard users land inside; pointer users don't see a ring).
-  (sheet.querySelector('.item.active, [aria-pressed="true"]') || sheet.querySelector('button:not(.sheet-close), input, textarea, select, [tabindex="0"]'))?.focus({ preventScroll: true });
+  const first = sheet.querySelector('.item.active, [aria-pressed="true"]')
+    || sheet.querySelector('button:not(.sheet-close):enabled, input:enabled:not([hidden]), textarea:enabled, select:enabled, [tabindex="0"]');
+  first?.focus({ preventScroll: true });
+  if (!sheet.contains(document.activeElement)) sheet.querySelector('.sheet-close').focus({ preventScroll: true });
   return close;
 }
 

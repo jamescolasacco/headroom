@@ -40,7 +40,7 @@ export class Session {
     this.videoConfig = null;
     this.lastFrameAt = 0;
     this.frameStats = { receiveMs: 0, encodeMs: 0 };
-    this.keyframeAskedAt = 0;
+    this.keyframeAskedAt = -Infinity;
     this.wakeLock = null;
     this.relative = false;
     this.disposed = false;
@@ -425,10 +425,19 @@ export class Session {
     });
     c.addEventListener('fatal', e => {
       const m = e.detail;
+      // A terminal message must be reachable even when a sheet or keyboard was open.
+      closeSheet();
+      this._releaseInput();
+      this.softkbd?.hide();
+      this.extraKeys?.hide();
+      this.typing?.reset();
+      this.clipboard.clear();
+      this._dropHint(false);
+      this.setAudio(false);
+      this.toolbar.refresh();
       const back = [{ label: 'Back', primary: true, onClick: () => this.stop() }];
       if (m.code === 'ended') {
         // The other computer ended it (its Stop, its sign-in removed, Headroom Server quit): no reconnecting.
-        this._releaseInput();
         this._overlay('Session ended', `${m.message || 'The other computer ended the session.'}${this.host.support ? ' To connect again, ask them for a new code.' : ''}`, false, back);
       } else if (this.host.support && (m.code === 'unauthorized' || m.code === 'bad-code' || m.code === 'declined')) {
         // A guest: a wrong or used code, "Decline", or the session ended from the other computer.
@@ -454,9 +463,12 @@ export class Session {
     c.addEventListener('state', e => {
       const { state, attempt, reason } = e.detail;
       if (state === 'reconnecting') {
+        closeSheet();
         this._releaseInput();
         this.typing?.reset();
         this.clipboard.clear();
+        this._dropHint(false);
+        this.toolbar.refresh();
         if (!this._opened && this.host.account) {
           // It was listed as there, but it doesn't answer: it just fell asleep. It's tried again until it's back.
           if (attempt > 2) this.waitingFor('It isn\'t answering.');
@@ -479,6 +491,7 @@ export class Session {
     const was = this.permissions;
     this.permissions = next;
     if (was.clipboard && !next.clipboard) this.clipboard.clear();
+    if (was.files && !next.files) this._dropHint(false);
     // Only the sheet that needed it closes (or More, which lists it): Settings, Displays or Shortcuts stay open.
     const lost = [...(was.clipboard && !next.clipboard ? ['Clipboard'] : []), ...(was.files && !next.files ? ['Files'] : [])];
     if (lost.length && [...lost, 'More'].includes(this.toolbar?._sheetLabel)) closeSheet();
@@ -607,12 +620,13 @@ export class Session {
     this._onFs = () => this._fullscreenChanged();
     this._onMouseTop = e => { if (e.clientY < 6 && e.pointerType === 'mouse') this.toolbar.peek(2500); };
     // Files dragged over the session are never left to the browser: it would open them in place of the session.
-    this._onDragOver = e => { if (e.dataTransfer?.types?.includes('Files')) { e.preventDefault(); this._dropHint(this.permissions.files); } };
+    this._onDragOver = e => { if (e.dataTransfer?.types?.includes('Files')) { e.preventDefault(); this._dropHint(this.conn.isOpen && this.permissions.files); } };
     this._onDragLeave = e => { if (!e.relatedTarget) this._dropHint(false); };
     this._onDrop = e => {
       this._dropHint(false);
       if (!e.dataTransfer?.types?.includes('Files')) return;
       e.preventDefault();
+      if (!this.conn.isOpen) { toast('Connect before sending files.'); return; }
       if (!this.permissions.files) { toast('File transfer isn\'t allowed'); return; }
       this.toolbar.uploadFiles([...e.dataTransfer.files]);
     };
@@ -878,6 +892,7 @@ export class Session {
     this._offNative?.();
     postNative({ cmd: 'session', active: false });
     closeSheet();
+    this._dropHint(false);
     try { this.keyboard?.detach(); } catch { }
     try { this.mouse?.detach(); } catch { }
     try { this.touch?.detach(); } catch { }

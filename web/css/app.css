@@ -361,6 +361,7 @@ label.field { display: block; margin: var(--s4) 0 6px; font-size: var(--t-label)
 .row-center { display: flex; justify-content: center; margin-top: var(--s4); }
 .row-center.links { gap: var(--s2); align-items: baseline; color: var(--ink-3); font-size: var(--t-small); flex-wrap: wrap; }
 .row-center.links button.link { font-size: var(--t-small); }
+.links [data-signup][hidden] + span { display: none; }
 
 /* signed in: your devices, as a shelf of screens */
 .shelf-head { display: flex; align-items: baseline; justify-content: space-between; gap: var(--s4); margin: 0 0 var(--s5); flex-wrap: wrap; }
@@ -691,6 +692,7 @@ button.task-row:not(:disabled):not([aria-disabled="true"]):active { transform: n
 }
 @media (max-width: 720px) { .tb-screen .tb-name { display: none; } .tb-screen { padding: 0 6px; } }
 @media (max-width: 374px) { .toolbar.pinned .tb { min-width: 40px; } } /* a 360 px phone still fits the whole bar */
+@media (max-width: 345px) { .toolbar.pinned .tb-screen { display: none; } }
 
 /* sheets (option panels under the toolbar) */
 .sheet-backdrop { position: absolute; inset: 0; z-index: 29; background: rgba(0, 0, 0, .25); }
@@ -708,7 +710,7 @@ button.task-row:not(:disabled):not([aria-disabled="true"]):active { transform: n
   @starting-style { .sheet { transform: translate(-50%, -6px); } }
   @starting-style { #toolbar.pinned ~ .sheet { transform: translate(-50%, 6px); } }
 }
-.sheet h3 { font-size: var(--t-small); font-weight: 600; color: var(--ink-2); margin: var(--s3) 12px 6px; }
+.sheet h3 { font-size: var(--t-small); font-weight: 600; color: var(--ink-2); margin: var(--s3) 12px 6px; overflow-wrap: anywhere; }
 /* the close button of a dialog or sheet (dom.js closeStrip): a strip that sticks to the top while it scrolls, with no
    height of its own, holds it in the corner; it's opaque, so what scrolls under it doesn't show through */
 .close-strip { position: sticky; top: 0; height: 0; z-index: 3; }
@@ -742,6 +744,13 @@ button.task-row:not(:disabled):not([aria-disabled="true"]):active { transform: n
 .sheet .item > span:first-child { display: inline-flex; align-items: center; gap: var(--s3); }
 .sheet .item.active { color: var(--light); font-weight: 500; }
 .sheet .row { padding: 6px 10px 10px; }
+/* Four long choices (keyboard or pinch) need a second row on phones. Keep all five resolutions readable too. */
+.sheet .seg { flex-wrap: wrap; }
+@media (max-width: 400px) {
+  .sheet .seg:has(> :nth-child(4):last-child) { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .sheet .seg button { padding-inline: 4px; white-space: normal; }
+  .sheet .seg:has(> :nth-child(5)) button { padding-inline: 1px; }
+}
 .sheet .muted { color: var(--ink-2); }
 .sheet .sound-status { margin: 0 12px 6px; }
 .sheet textarea { min-height: 110px; background: rgba(0, 0, 0, .32); padding: 10px; font: var(--t-body) var(--mono); resize: vertical; } /* 16px: iOS doesn't zoom */
@@ -754,7 +763,11 @@ button.task-row:not(:disabled):not([aria-disabled="true"]):active { transform: n
 .sheet summary::after { content: ""; width: 7px; height: 7px; border-right: 1.5px solid currentColor; border-bottom: 1.5px solid currentColor; transform: rotate(-45deg); transition: transform .2s var(--ease-out); }
 .sheet details[open] > summary::after { transform: rotate(45deg); }
 .files-path { font: var(--t-meta) var(--mono); color: var(--ink-3); padding: 2px 12px 8px; word-break: break-all; }
-.file-row { display: grid; grid-template-columns: 22px 1fr auto; gap: 10px; align-items: center; }
+.files-note { font-size: var(--t-small); color: var(--ink-2); padding: 8px 12px; overflow-wrap: anywhere; }
+.files-note[role=alert] { color: var(--stop-ink); }
+.sheet .item > span:has(.file-row) { min-width: 0; }
+.sheet .item:has(.file-row) .sub { flex: none; }
+.file-row { display: grid; grid-template-columns: 22px minmax(0, 1fr); gap: 10px; align-items: center; min-width: 0; white-space: normal; overflow-wrap: anywhere; }
 .file-row svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: 1.7; }
 .progress { height: 4px; border-radius: 2px; background: var(--rim-strong); overflow: hidden; margin: 4px 12px 10px; }
 .progress > div { height: 100%; width: 100%; background: var(--l-dot); transform: scaleX(0); transform-origin: left; transition: transform .15s linear; }

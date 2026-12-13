@@ -2,6 +2,73 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { ClipboardSync, MAX_CLIP_BYTES, clipTooLarge } from '../web/js/clipboard.js';
 
+function fixture(t, api = {}) {
+  globalThis.window = new EventTarget();
+  globalThis.document = Object.assign(new EventTarget(), { visibilityState: 'visible', hasFocus: () => false });
+  const sent = [], written = [];
+  Object.defineProperties(navigator, {
+    clipboard: { configurable: true, value: { writeText: async s => written.push(s), ...api } },
+    permissions: { configurable: true, value: { query: async () => ({ state: 'granted' }) } },
+  });
+  const clip = new ClipboardSync({ sendJson: m => sent.push(m.text) }, () => true);
+  t.after(() => { clip.dispose(); delete navigator.clipboard; delete navigator.permissions; });
+  return { clip, sent, written };
+}
+
+test('a newer local copy or an empty host clipboard cancels an older deferred write', t => {
+  const { clip, written, sent } = fixture(t);
+  clip.onRemote('previous');
+  clip.onRemote('');
+  clip.onUserGesture();
+  clip.onRemote('host');
+  clip.pushLocal('local');
+  clip.onUserGesture();
+  assert.deepEqual(written, []);
+  clip.pushLocal('host');
+  assert.deepEqual(sent, ['local', 'host']);
+});
+
+test('a clipboard read started before reconnect cannot send text into the next connection', async t => {
+  const reads = [];
+  const { clip, sent } = fixture(t, { readText: () => new Promise(resolve => reads.push(resolve)) });
+  const auto = clip._readLocalIfGranted();
+  await Promise.resolve();
+  const explicit = clip.readLocalExplicit();
+  clip.clear();
+  reads.forEach(resolve => resolve('stale'));
+  await auto;
+  await assert.rejects(explicit, /unavailable/);
+  assert.deepEqual(sent, []);
+});
+
+test('a clipboard write finishing after a reconnect cannot suppress a new paste', async t => {
+  let finish;
+  const { clip } = fixture(t, { writeText: () => new Promise(resolve => { finish = resolve; }) });
+  clip.onRemote('abc');
+  clip.onUserGesture();
+  clip.clear();
+  finish();
+  await Promise.resolve();
+  assert.equal(clip.pushLocal('abc'), 'sent');
+});
+
+test('a rejected browser copy falls back to the next gesture without reviving superseded text', async t => {
+  const { clip, written } = fixture(t, { write: async () => { throw new Error('not supported'); } });
+  const original = globalThis.ClipboardItem;
+  globalThis.ClipboardItem = class {};
+  t.after(() => { if (original) globalThis.ClipboardItem = original; else delete globalThis.ClipboardItem; });
+  clip.expectRemoteCopy();
+  clip.onRemote('superseded');
+  clip.onRemote('latest');
+  await new Promise(r => setImmediate(r));
+  await clip.onUserGesture();
+  clip.expectRemoteCopy();
+  clip.onRemote('fallback');
+  await new Promise(r => setImmediate(r));
+  await clip.onUserGesture();
+  assert.deepEqual(written, ['latest', 'fallback']);
+});
+
 test('clipboard sync respects permission changes during a browser read', async () => {
   globalThis.window = new EventTarget();
   globalThis.document = Object.assign(new EventTarget(), { visibilityState: 'visible', hasFocus: () => false });

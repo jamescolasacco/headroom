@@ -5,6 +5,7 @@ globalThis.window = {};
 globalThis.matchMedia = () => ({ matches: false });
 const { Connection } = await import('../web/js/connection.js');
 const { SoftKeyboard } = await import('../web/js/input/softkbd.js');
+const { Session } = await import('../web/js/session.js');
 
 class Socket {
   static OPEN = 1;
@@ -17,6 +18,46 @@ class Socket {
 }
 
 globalThis.WebSocket = Socket;
+
+test('a fresh viewer can recover video immediately and throttles repeated keyframe requests', t => {
+  const s = new Session({ id: 'test' }, {});
+  t.after(() => { s.life.abort(); s.audio.close(); });
+  let now = 12;
+  t.mock.method(performance, 'now', () => now);
+  const sent = [];
+  s.conn = { sendJson: m => sent.push(m.t) };
+  s.presenter = new EventTarget();
+  s._wirePresenter();
+  const ask = () => s.presenter.dispatchEvent(new Event('need-keyframe'));
+  ask();
+  assert.deepEqual(sent, ['keyframe']);
+  now += 499;
+  ask();
+  assert.equal(sent.length, 1);
+  now++;
+  ask();
+  assert.deepEqual(sent, ['keyframe', 'keyframe']);
+});
+
+test('a session ending remotely releases input and sound before showing Back', t => {
+  const s = new Session({ id: 'test' }, {});
+  t.after(() => { s.life.abort(); s.audio.close(); });
+  const events = [];
+  s.conn = new EventTarget();
+  s.conn.sendJson = () => {};
+  s.keyboard = { releaseAll: () => events.push('released') };
+  s.softkbd = { hide: () => events.push('hidden') };
+  s.clipboard = { clear: () => events.push('cleared') };
+  s.toolbar = { refresh() {} };
+  s.audioOn = true;
+  t.mock.method(s.audio, 'close', () => events.push('muted'));
+  s._dropHint = on => assert.equal(on, false);
+  s._overlay = (title, detail, spinner, actions) => events.push(title, actions[0].label);
+  s._wireConnection();
+  s.conn.dispatchEvent(new CustomEvent('fatal', { detail: { code: 'ended' } }));
+  assert.equal(s.audioOn, false);
+  assert.deepEqual(events, ['released', 'hidden', 'cleared', 'muted', 'Session ended', 'Back']);
+});
 
 test('a replacement socket waits for its own welcome and ignores queued events from the old one', t => {
   const c = new Connection({ url: 'https://host.example', token: 'test' });

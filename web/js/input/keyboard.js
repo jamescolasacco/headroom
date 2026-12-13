@@ -21,6 +21,7 @@ export class KeyboardInput {
     this.swallowUp = new Set();     // keys whose keyup must not be forwarded (translated chords)
     this.metaHeldKeys = new Set();  // keys pressed while Cmd held (their keyup may never arrive on macOS)
     this.pendingPaste = null;
+    this.pasteTimers = new Set();
     this.lastLocks = null;
     this._onDown = e => this._keydown(e);
     this._onUp = e => this._keyup(e);
@@ -53,9 +54,9 @@ export class KeyboardInput {
   detach() {
     this.releaseAll();
     this.enabled = false;
-    window.removeEventListener('keydown', this._onDown, true);
-    window.removeEventListener('keyup', this._onUp, true);
-    document.removeEventListener('paste', this._onPaste, true);
+    window.removeEventListener('keydown', this._onDown, { capture: true });
+    window.removeEventListener('keyup', this._onUp, { capture: true });
+    document.removeEventListener('paste', this._onPaste, { capture: true });
     window.removeEventListener('blur', this._onBlur);
   }
 
@@ -114,6 +115,12 @@ export class KeyboardInput {
   }
 
   releaseAll() {
+    // A browser paste and its delayed host shortcut belong to the same focused session.
+    clearTimeout(this.pendingPaste?.timer);
+    this.pendingPaste = null;
+    for (const timer of this.pasteTimers) clearTimeout(timer);
+    this.pasteTimers.clear();
+    this.lastLocks = null;
     for (const c of [...this.down]) this.send(c, false);
     this.down.clear();
     this.physicalControls.clear();
@@ -205,6 +212,7 @@ export class KeyboardInput {
       ? (this.profile === 'cmdctrl' ? e.ctrlKey && !e.metaKey : e.metaKey && !e.ctrlKey)
       : (this.profile === 'pc' ? e.ctrlKey && !e.metaKey : (e.metaKey || e.ctrlKey)));
     if (pasteCombo && !e.repeat) {
+      if (!this.allowed) { e.preventDefault(); return; }
       let action = this._resolve(code, e);
       // Replay as a self-contained chord: the user may release Ctrl before the replay fires.
       if (action.kind === 'key') {
@@ -273,6 +281,7 @@ export class KeyboardInput {
     if (t && t.closest && t.closest('#sheet, dialog, .local-input')) return;
     const text = e.clipboardData?.getData('text/plain');
     e.preventDefault();
+    if (!this.allowed) return;
     if (text && this.ctx.clipboard?.pushLocal(text) === 'too-large') {
       // It can't go over: pasting now would paste what the other computer had already.
       if (this.pendingPaste) { clearTimeout(this.pendingPaste.timer); this.pendingPaste = null; }
@@ -284,11 +293,19 @@ export class KeyboardInput {
       const { action } = this.pendingPaste;
       this.pendingPaste = null;
       // Give the host a moment to set its clipboard before the keystroke lands.
-      setTimeout(() => this._replay(action), text ? 40 : 0);
+      this._queuePaste(() => this._replay(action), text ? 40 : 0);
     } else if (text) {
       // Paste from the browser's menu: paste on the host too.
-      setTimeout(() => this.chord([this.macHost ? 'MetaLeft' : 'ControlLeft', 'KeyV']), 40);
+      this._queuePaste(() => this.chord([this.macHost ? 'MetaLeft' : 'ControlLeft', 'KeyV']), 40);
     }
+  }
+
+  _queuePaste(replay, delay) {
+    const timer = setTimeout(() => {
+      this.pasteTimers.delete(timer);
+      if (this.enabled && this.allowed) replay();
+    }, delay);
+    this.pasteTimers.add(timer);
   }
 
   _flushPaste() {
