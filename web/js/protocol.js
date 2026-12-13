@@ -28,11 +28,12 @@ export function mouseButton(button, down) {
 }
 
 /** dx/dy in Windows wheel units (120 = one notch). +dy scrolls up / away from the user. */
-export function wheel(dx, dy) {
-  const b = new ArrayBuffer(5), v = new DataView(b);
+export function wheel(dx, dy, stepped = false) {
+  const b = new ArrayBuffer(stepped ? 6 : 5), v = new DataView(b);
   v.setUint8(0, C2H.MOUSE_WHEEL);
   v.setInt16(1, clamp16(dx), true);
   v.setInt16(3, clamp16(dy), true);
+  if (stepped) v.setUint8(5, 1);
   return b;
 }
 

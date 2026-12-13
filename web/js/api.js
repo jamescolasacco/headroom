@@ -12,11 +12,13 @@ async function json(resp) {
   return body;
 }
 
-export async function listFiles(host, path) {
+export async function listFiles(host, path, signal) {
   const r = await fetch(`${host.url}/api/files/list?path=${encodeURIComponent(path || '')}`, {
-    headers: { Authorization: `Bearer ${host.token}` }, cache: 'no-store',
+    headers: { Authorization: `Bearer ${host.token}` }, cache: 'no-store', signal,
   });
-  return json(r);
+  const body = await json(r);
+  if (typeof body?.path !== 'string' || !Array.isArray(body.entries)) throw new Error('Could not read this folder.');
+  return body;
 }
 
 /** Why the computer didn't keep an upload, in words (both hosts answer with the same statuses). */
@@ -48,8 +50,10 @@ export function uploadFile(host, file, dir, onProgress, signal) {
     xhr.onload = () => {
       let body = null;
       try { body = JSON.parse(xhr.responseText); } catch { /* not JSON */ }
-      if (xhr.status >= 200 && xhr.status < 300) resolve(body || {});
-      else reject(new Error(uploadError(xhr.status, body)));
+      if (xhr.status < 200 || xhr.status >= 300) reject(new Error(uploadError(xhr.status, body)));
+      else if (typeof body?.path !== 'string' || !body.path || typeof body.name !== 'string' || !body.name) {
+        reject(new Error('the computer did not confirm the save. Check the folder before retrying'));
+      } else resolve(body);
     };
     xhr.onerror = () => reject(new Error(uploadError(0)));
     xhr.onabort = stopped;

@@ -11,7 +11,36 @@ globalThis.matchMedia = () => ({ matches: false, addEventListener() {} });
 globalThis.window = Object.assign(new EventTarget(), { isSecureContext: true });
 globalThis.document = Object.assign(new EventTarget(), { body: {}, activeElement: null });
 const { KeyboardInput } = await import('../web/js/input/keyboard.js');
-const { StickyModifiers } = await import('../web/js/ui/extrakeys.js');
+const { StickyModifiers, ExtraKeysBar } = await import('../web/js/ui/extrakeys.js');
+
+test('a held keys-bar arrow keeps Shift through repeat and hiding the bar stops all repeat input', t => {
+  const f = fixture(t);
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  const bar = Object.assign(Object.create(ExtraKeysBar.prototype), { keyboard: f.kb, mods: f.kb.ctx.mods, el: {} });
+  bar.mods.tap('ShiftLeft');
+  bar._down({ code: 'ArrowRight', repeat: true }, { pointerId: 1, clientX: 10, clientY: 15 });
+  t.mock.timers.tick(380);
+  assert.equal(f.take(), '+ShiftLeft +ArrowRight -ArrowRight');
+  t.mock.timers.tick(55);
+  assert.equal(f.take(), '+ArrowRight -ArrowRight');
+  bar.hide();
+  assert.equal(f.take(), '-ShiftLeft');
+  t.mock.timers.tick(1500);
+  assert.equal(f.take(), '');
+});
+
+test('using Shift between two taps keeps the next Shift one-shot', t => {
+  const f = fixture(t);
+  const mods = f.kb.ctx.mods;
+  mods.tap('ShiftLeft');
+  assert.equal(f.keys('+ArrowRight', '-ArrowRight'), '+ShiftLeft +ArrowRight -ShiftLeft -ArrowRight');
+  mods.tap('ShiftLeft');
+  assert.equal(f.keys('+ArrowRight', '-ArrowRight'), '+ShiftLeft +ArrowRight -ShiftLeft -ArrowRight');
+  assert.equal(mods.hasActive(), false);
+  mods.tap('ShiftLeft');
+  mods.tap('ShiftLeft');
+  assert.equal(mods.state.get('ShiftLeft'), 'locked');
+});
 
 function fixture(t, hostOs = 'windows') {
   const sent = [], json = [], pushed = [], hotkeys = [], control = { allowed: true };
@@ -63,6 +92,33 @@ function fixture(t, hostOs = 'windows') {
     take: () => sent.splice(0).join(' '),
   };
 }
+
+test('a delayed paste cannot jump across a blur, reconnect, or switch to another session', t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const f = fixture(t);
+  for (const kind of ['timeout', 'shortcut', 'menu']) {
+    if (kind !== 'menu') f.keys('+ControlLeft', '+KeyV', '-KeyV', '-ControlLeft');
+    if (kind !== 'timeout') f.paste('old');
+    f.kb.releaseAll();
+    t.mock.timers.tick(200);
+    assert.equal(f.take(), '', kind);
+  }
+  f.paste('new');
+  t.mock.timers.tick(50);
+  assert.equal(f.take(), '+ControlLeft +KeyV -KeyV -ControlLeft');
+});
+
+test('a paste made in view-only mode is not replayed when control returns', t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const f = fixture(t);
+  f.control.allowed = false;
+  f.keys('+ControlLeft', '+KeyV', '-KeyV', '-ControlLeft');
+  f.paste('local only');
+  f.control.allowed = true;
+  t.mock.timers.tick(200);
+  assert.deepEqual(f.pushed, []);
+  assert.equal(f.take(), '');
+});
 
 test('a quick Ctrl+V (V up before the paste goes out) leaves no key down, and the next Ctrl+V pastes too', async t => {
   const f = fixture(t);

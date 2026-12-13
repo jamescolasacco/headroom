@@ -3,6 +3,224 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { touchFixture } from './touch-fixture.mjs';
+import { wheel } from '../web/js/protocol.js';
+
+test('adding a third finger switches a modified scroll to a local pan and releases the modifier', t => {
+  const f = touchFixture(t);
+  const mod = [];
+  f.ctx.mods = { hasActive: () => true, pressForClick: () => mod.push('down'), releaseAfterClick: () => mod.push('up') };
+  f.two(X, Y, 0, 40, { keep: true }); f.frame();
+  const count = f.sent.length;
+  f.down(3, X, Y + 80);
+  assert.deepEqual(mod, ['down', 'up']);
+  f.move(1, X - 40, Y + 60); f.move(2, X + 40, Y + 60); f.move(3, X, Y + 100);
+  f.frame(); f.up(3); f.up(1); f.up(2); f.advance(1000);
+  assert.ok(f.local.pan.length);
+  assert.equal(f.sent.length, count);
+  assert.deepEqual(mod, ['down', 'up']);
+});
+
+test('a finger rolling on lift preserves a two-finger tap, and a parallel 8 px swipe scrolls before lift', t => {
+  const f = touchFixture(t);
+  f.ctx.steppedScroll = () => true;
+  f.down(1, X, Y); f.down(2, X + 50, Y); f.advance(80);
+  f.up(1, X + 12, Y); f.fire('lostpointercapture', 1, X + 12, Y); f.up(2);
+  assert.deepEqual(f.host().presses, [[2, 1]]);
+  assert.equal(f.host().wheel.x, 0);
+  f.advance(600);
+  f.two(X, Y, 0, 8, { keep: true }); f.frame();
+  assert.equal(f.host().wheel.y, 120);
+  f.advance(500); f.up(1); f.up(2);
+  assert.equal(f.host().wheel.y, 120);
+});
+
+test('one finger reporting a frame early mid-swipe does not start a pinch', t => {
+  const f = touchFixture(t);
+  f.down(1, X - 40, Y); f.down(2, X + 40, Y);
+  f.move(1, X - 36, Y); f.move(2, X + 44, Y); f.frame();
+  f.move(1, X - 5, Y); f.frame();
+  f.advance(12);
+  f.move(2, X + 75, Y); f.frame();
+  f.up(1); f.up(2);
+  assert.ok(f.host().wheel.x < 0);
+  assert.deepEqual(f.local.pinch, []);
+});
+
+test('a short two-finger swipe can arrive as two releases without any moves', t => {
+  for (const mode of ['touch', 'trackpad']) {
+    for (const [dx, dy] of [[0, -8], [20, 0]]) {
+      const f = touchFixture(t, { mode });
+      f.ctx.steppedScroll = () => true;
+      f.down(1, X - 40, Y); f.down(2, X + 40, Y);
+      f.advance(50);
+      f.up(1, X - 40 + dx, Y + dy);
+      f.advance(8);
+      f.up(2, X + 40 + dx, Y + dy);
+      f.advance(700);
+      assert.deepEqual(f.host().presses, []);
+      assert.deepEqual(f.local.pinch, []);
+      assert.deepEqual(f.host().wheel, { x: dx ? -120 : 0, y: dy ? -120 : 0 });
+    }
+  }
+});
+
+test('a lingering finger after a two-finger tap cannot turn it into a swipe', t => {
+  const f = touchFixture(t);
+  f.down(1, X - 40, Y); f.down(2, X + 40, Y);
+  f.up(1, X - 40, Y + 10);
+  f.advance(150);
+  f.up(2, X + 40, Y + 24);
+  assert.deepEqual(f.sent, []);
+  assert.deepEqual(f.local.pinch, []);
+});
+
+test('stepped scrolling counts travel consistently across different event rates', t => {
+  for (const steps of [1, 2, 4, 8, 10, 16, 30, 40]) {
+    const f = touchFixture(t);
+    f.ctx.steppedScroll = () => true;
+    f.two(X, Y, 0, -100, { steps });
+    assert.deepEqual(f.host().wheel, { x: 0, y: -480 }, `${steps} samples`);
+  }
+});
+
+test('a stationary left hold absorbs finger wobble and lift jitter in direct and trackpad modes', t => {
+  for (const mode of ['touch', 'trackpad']) {
+    const f = touchFixture(t, { mode });
+    f.prefs.longPress = 'left';
+    f.down(1, X, Y); f.move(1, X + 3, Y); f.advance(500);
+    f.move(1, X + 5, Y + 1); f.move(1, X + 1, Y - 1); f.up(1, X + 4, Y);
+    const h = f.host();
+    assert.deepEqual(h.presses, [[0, 1]]);
+    assert.deepEqual(h.held, []);
+    assert.deepEqual(h.drags, [0, 0]);
+  }
+});
+
+test('stepped wheels retain the legacy packet prefix and mark discrete events for the Mac', () => {
+  assert.deepEqual([...new Uint8Array(wheel(-120, 120, true))], [...new Uint8Array(wheel(-120, 120)), 1]);
+  assert.equal(wheel(7, 19).byteLength, 5);
+});
+
+test('staggered direct-touch scroll never grabs the control under the first finger', t => {
+  const f = touchFixture(t, { mode: 'touch' });
+  f.down(1, X, Y); f.advance(16); f.move(1, X, Y - 12);
+  f.advance(20); f.down(2, X + 50, Y - 12);
+  f.advance(16); f.move(1, X, Y - 17); f.move(2, X + 57, Y - 15); f.frame();
+  f.advance(16); f.move(1, X, Y - 34); f.move(2, X + 52, Y - 34);
+  f.up(1); f.up(2); f.advance(500);
+  assert.deepEqual(f.host().presses, []);
+  assert.deepEqual(f.local.pinch, []);
+  assert.ok(f.host().wheel.y < 0);
+  assert.equal(f.host().wheel.x, 0);
+});
+
+test('quick direct drags flush on lift and a short stationary drag commits at the two-finger deadline', t => {
+  for (const quickLift of [false, true]) {
+    const f = touchFixture(t, { mode: 'touch' });
+    f.down(1, X, Y); f.advance(16); f.move(1, X, Y + 14);
+    if (!quickLift) { f.advance(90); assert.deepEqual(f.host().held, [0]); }
+    f.up(1); f.advance(1000);
+    assert.deepEqual(f.host().presses, [[0, 1]]);
+    assert.deepEqual(f.host().held, []);
+    assert.ok(f.host().drags[0] > 0);
+  }
+});
+
+test('minor sideways drift stays off the horizontal wheel through staggered lift and momentum', t => {
+  const f = touchFixture(t);
+  f.two(X, Y, 12, -150, { keep: true });
+  f.up(1); f.advance(120);
+  assert.ok(f.touch.inertia);
+  f.up(2); f.advance(1400);
+  assert.ok(f.host().wheel.y < 0);
+  assert.equal(f.host().wheel.x, 0);
+});
+
+test('short parallel strokes scroll the intended target when the first finger reports a frame early', t => {
+  for (const mode of ['touch', 'trackpad']) {
+    for (const steps of [false, true]) {
+      const f = touchFixture(t, { mode, cursorAt: [0.2, 0.7] });
+      f.ctx.steppedScroll = () => steps;
+      f.down(1, X - 35, Y); f.down(2, X + 35, Y);
+      f.move(1, X - 21, Y); f.advance(16);
+      f.move(2, X + 49, Y); f.up(2); f.up(1); f.advance(500);
+      assert.deepEqual(f.local.pinch, []);
+      assert.deepEqual(f.host().presses, []);
+      assert.ok(f.host().wheel.x < 0);
+      const at = f.sent[0].p;
+      const target = mode === 'touch' ? f.viewport.toRemote(X, Y) : { nx: 0.2, ny: 0.7 };
+      assert.equal(at[0], 'at');
+      assert.ok(Math.hypot(at[1] - target.nx, at[2] - target.ny) < 0.00001);
+      if (steps) assert.deepEqual(f.sent.at(-1).p, ['wheel', -120, 0]);
+    }
+  }
+});
+
+test('wheel steps preserve both axes and direction without momentum or cross-gesture residue', t => {
+  for (const natural of [true, false]) {
+    const f = touchFixture(t);
+    f.ctx.steppedScroll = () => true;
+    f.prefs.naturalScroll = natural;
+    f.two(X, Y, 90, -70);
+    const wheel = f.sent.map(x => x.p).filter(p => p[0] === 'wheel');
+    assert.ok(wheel.length >= 2);
+    for (const [, x, y] of wheel) {
+      assert.ok([0, natural ? -120 : 120].includes(x));
+      assert.ok([0, natural ? -120 : 120].includes(y));
+    }
+    assert.ok(f.host().wheel.x && f.host().wheel.y);
+    const count = f.sent.length;
+    f.advance(1000);
+    assert.equal(f.sent.length, count);
+    f.two(X, Y, 0, 10);
+    assert.deepEqual(f.sent.at(-1).p, ['wheel', 0, natural ? 120 : -120]);
+  }
+});
+
+test('sticky modifiers span the full phone scroll and release before any plain wheel can follow', t => {
+  for (const interrupted of [false, true]) {
+    const f = touchFixture(t);
+    let active = true;
+    f.ctx.mods = { hasActive: () => active, pressForClick: () => f.sent.push({ p: ['mod', 1] }),
+      releaseAfterClick: () => { active = false; f.sent.push({ p: ['mod', 0] }); } };
+    f.two(X, Y, 0, -110, { keep: true }); f.frame();
+    if (interrupted) f.cancel(2);
+    f.up(1); f.up(2); f.advance(1500);
+    const events = f.sent.map(e => e.p).filter(p => p[0] !== 'at');
+    assert.deepEqual(events[0], ['mod', 1]);
+    assert.deepEqual(events.at(-1), ['mod', 0]);
+    assert.ok(events.length > 2 && events.slice(1, -1).every(p => p[0] === 'wheel'));
+  }
+});
+
+test('left hold presses before lift and releases once on lift, capture loss or a second finger', t => {
+  for (const mode of ['touch', 'trackpad']) {
+    for (const end of ['lift', 'lost capture', 'second finger']) {
+      const f = touchFixture(t, { mode });
+      f.prefs.longPress = 'left';
+      f.down(1, X, Y); f.advance(500);
+      assert.deepEqual(f.host().held, [0]);
+      f.move(1, X + 20, Y);
+      if (end === 'lost capture') f.fire('lostpointercapture', 1, X, Y);
+      if (end === 'second finger') f.down(2, X + 60, Y);
+      if (end !== 'lift') assert.deepEqual(f.host().held, []);
+      f.up(1); if (end === 'second finger') f.up(2);
+      f.advance(1500);
+      assert.deepEqual(f.host().events.filter(e => e.type === 'up' || e.type === 'down').map(e => [e.type, e.b]), [['down', 0], ['up', 0]]);
+      assert.ok(f.host().drags[0]);
+    }
+  }
+});
+
+test('the first trackpad movement preserves its full displacement on both axes', t => {
+  const f = touchFixture(t);
+  f.down(1, X, Y);
+  for (let d = 1; d <= 8; d++) { f.move(1, X + d / 2, Y + d / 2); f.advance(12); }
+  f.move(1, X + 12, Y + 12); f.up(1);
+  const pos = f.host().pos;
+  assert.ok(pos.x - 640 >= 12 * 1.5 / f.viewport.scale - 0.01);
+  assert.ok(Math.abs((pos.x - 640) - (pos.y - 360)) < 0.01);
+});
 
 const X = 195, Y = 300; // a finger on a phone in portrait; the desktop is drawn 384 × 216 from (0, 200)
 
@@ -40,13 +258,85 @@ test('tap, then touch and drag carries the click count: by character, word, para
     assert.equal(drag.clickState, n, `${n} taps then drag: the drag's press counts ${n}`);
     assert.ok(h.drags[0] >= 5, 'the pointer dragged with the left button down');
     assert.deepEqual(h.held, []);
-    if (n === 1) {
-      assert.deepEqual(h.presses, [[0, 1], [0, 1]], 'tap then drag is a click and a separate drag, never a double click');
-      const click = h.events.find(e => e.type === 'down');
-      assert.ok(Math.hypot(drag.x - click.x, drag.y - click.y) >= 5, 'the drag presses 5+ points from the click');
-    } else {
-      assert.equal(h.presses.length, n, 'the drag carries the last tap\'s press on (no extra press)');
+    assert.equal(h.presses.length, n, 'the drag continues the last press');
+  }
+});
+
+test('tap-drag grabs a narrow target once and keeps it through the final drop', t => {
+  for (const mode of ['trackpad', 'touch']) {
+    for (const [x, y] of [[8, 8], [299, 0], [150, 120]]) {
+      const f = touchFixture(t, { mode, srcW: 300, srcH: 200, scale: 1, ox: 0, oy: 0, cursorAt: [x / 300, y / 200] });
+      f.tap(x, y);
+      f.advance(170);
+      f.down(1, x - 4, y + 3);
+      f.advance(500);
+      f.move(1, x - 4, y + 5); // wobble while acquiring the grip
+      f.move(1, x - 24, y + 30);
+      f.move(1, 100, 135);
+      f.up(1, 110, 152); // the final position arrives only with the release
+      f.advance(1000);
+      const { events, presses, held } = f.host();
+      assert.deepEqual(presses, [[0, 1]], mode);
+      const seq = events.filter(e => e.type !== 'moved');
+      assert.deepEqual([seq[0].x, seq[0].y].map(Math.round), [x, y]);
+      assert.equal(seq[0].type, 'down');
+      assert.ok(seq.length >= 3);
+      assert.ok(seq.slice(1, -1).every(e => e.type === 'leftDragged'));
+      assert.equal(seq.at(-1).type, 'up');
+      const drop = seq.at(-1);
+      assert.deepEqual([drop.x, drop.y], [seq.at(-2).x, seq.at(-2).y]);
+      if (mode === 'touch') assert.deepEqual([drop.x, drop.y].map(Math.round), [110, 152]);
+      assert.deepEqual(held, []);
     }
+  }
+});
+
+test('losing capture during a tap-drag releases once and ignores the old finger', t => {
+  const f = touchFixture(t);
+  f.tap(X, Y);
+  f.down(2, X + 2, Y);
+  f.move(2, X + 30, Y);
+  f.fire('lostpointercapture', 2, X + 30, Y);
+  assert.deepEqual(f.host().held, []);
+  const count = f.sent.length;
+  f.up(2, X + 50, Y);
+  f.advance(1000);
+  assert.equal(f.sent.length, count);
+});
+
+test('a second tap that begins after the drag window completes two clicks', t => {
+  const f = touchFixture(t);
+  f.tap(X, Y);
+  f.advance(350);
+  assert.deepEqual(f.host().held, []);
+  f.tap(X, Y);
+  f.advance(350);
+  assert.deepEqual(f.host().presses, [[0, 1], [0, 2]]);
+  assert.deepEqual(f.host().held, []);
+});
+
+test('a pending click releases before a physical key is handled at the window', t => {
+  const f = touchFixture(t);
+  f.touch.detach();
+  const root = new EventTarget();
+  f.ctx.layer.ownerDocument = Object.assign(new EventTarget(), { defaultView: root });
+  f.touch.attach();
+  root.addEventListener('keydown', () => f.sent.push({ p: ['key', 'KeyA', 1] }), true);
+  f.tap(X, Y);
+  root.dispatchEvent(new Event('keydown'));
+  assert.deepEqual(f.sent.slice(-2).map(e => e.p), [['button', 0, 0], ['key', 'KeyA', 1]]);
+});
+
+test('another input completes a pending tap before it moves the pointer or uses a key', t => {
+  for (const type of ['pointermove', 'pointerdown', 'wheel', 'keydown', 'beforeinput']) {
+    const f = touchFixture(t);
+    f.tap(X, Y);
+    assert.deepEqual(f.host().held, [0]);
+    f.ctx.layer.dispatchEvent(Object.assign(new Event(type), { pointerType: 'mouse' }));
+    assert.deepEqual(f.host().held, []);
+    const count = f.sent.length;
+    f.advance(700);
+    assert.equal(f.sent.length, count);
   }
 });
 

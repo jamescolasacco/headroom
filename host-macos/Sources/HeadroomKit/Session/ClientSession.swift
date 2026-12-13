@@ -369,7 +369,7 @@ public final class ClientSession: WebSocketPeer, VideoSink {
         case Wire.mouseButton where b.count >= 3:
             InputInjector.shared.button(input, Int(b[1]), down: b[2] != 0)
         case Wire.mouseWheel where b.count >= 5:
-            InputInjector.shared.wheel(Int(b.i16(at: 1)), Int(b.i16(at: 3)))
+            InputInjector.shared.wheel(Int(b.i16(at: 1)), Int(b.i16(at: 3)), stepped: b.count >= 6 && b[5] == 1)
         case Wire.keyEvent where b.count >= 4:
             let down = (b[1] & 1) != 0
             let len = Int(b[2])

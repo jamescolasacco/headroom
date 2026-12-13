@@ -198,9 +198,16 @@ export class SoftKeyboard extends EventTarget {
     const mods = this.ctx.mods;
     if (mods?.hasActive()) {
       // Ctrl/Alt/Win armed on the extra-keys bar: send real key chords (Ctrl+C, Win+R...).
+      let used = 0;
       for (const ch of text) {
+        // A single input event can contain a whole word. After a one-shot modifier,
+        // keep the remaining text intact, including characters without a key code.
+        if (!mods.hasActive()) break;
         const m = charToCode(ch.toLowerCase());
-        if (!m) continue;
+        // An emoji or IME result has no physical key. Keep it as text and don't
+        // apply the armed shortcut to some later letter in the same word.
+        if (!m) { mods.consume(); break; }
+        used += ch.length;
         const shift = m.shift || ch !== ch.toLowerCase();
         const held = [...mods.state.keys(), ...(shift ? ['ShiftLeft'] : [])];
         mods.pressForKey();
@@ -208,7 +215,8 @@ export class SoftKeyboard extends EventTarget {
         mods.consume();
         this.ctx.echo?.shortcut(held, /^(Key|Digit)/.test(m.code) ? m.code.replace(/^(Key|Digit)/, '') : ch);
       }
-      return;
+      text = text.slice(used);
+      if (!text) return;
     }
     // Plain text: layout-independent Unicode injection on the host.
     this.ctx.conn.sendJson({ t: 'text', s: text });

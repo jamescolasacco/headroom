@@ -49,6 +49,7 @@ export class StickyModifiers extends EventTarget {
   /** After a non-modifier key/click: release everything we pressed; one-shots disarm. */
   consume(code) {
     if (code && /^(Shift|Control|Alt|Meta|OS)/.test(code)) return;
+    this.lastTap = null; // a key or click between taps breaks a modifier double-tap
     if (!this.state.size && !this.pressed.size) return;
     for (const c of this.pressed) this.keyboard.send(c, false);
     this.pressed.clear();
@@ -60,6 +61,7 @@ export class StickyModifiers extends EventTarget {
   releaseAfterClick() { this.consume(); }
 
   clear() {
+    this.lastTap = null;
     for (const c of this.pressed) this.keyboard.send(c, false);
     this.pressed.clear();
     this.state.clear();
@@ -122,7 +124,7 @@ export class ExtraKeysBar {
     el.replaceChildren(this.typeBox, this.keys, this.hideBtn);
     this.setTextHidden(false);
     this._render();
-    mods.addEventListener('change', () => this._sync());
+    mods.addEventListener('change', () => this._sync(), { signal });
     // Tapping the bar must never take the keyboard away. Browsers follow a tap with a mouse press and a click, and some
     // (Firefox on iPhone) move focus off the keyboard's hidden input for them, which closes the keyboard: the bar
     // cancels both (a tap here is handled on its own: keys on the lift, the end buttons on touchend). If the keyboard
@@ -185,6 +187,7 @@ export class ExtraKeysBar {
   }
 
   _render() {
+    this.cancelHold();
     this.keys.replaceChildren();
     for (const k of KEYS) {
       if (k.sep) { const s = document.createElement('span'); s.className = 'xk-sep'; this.keys.append(s); continue; }
@@ -203,8 +206,9 @@ export class ExtraKeysBar {
       b.addEventListener('pointerdown', e => { e.preventDefault(); this._down(k, e); });
       b.addEventListener('pointermove', e => this._move(e));
       b.addEventListener('pointerup', e => this._up(k, e));
-      b.addEventListener('pointercancel', () => this._cancel());
-      b.addEventListener('pointerleave', () => this._cancel());
+      for (const event of ['pointercancel', 'pointerleave', 'lostpointercapture']) {
+        b.addEventListener(event, e => { if (this.touch?.id === e.pointerId) this.cancelHold(); });
+      }
       // From a keyboard (Enter or Space: a click with no pointer), press it once.
       b.addEventListener('click', e => { if (e.detail === 0) this._press(k); });
       this.keys.append(b);
@@ -212,50 +216,52 @@ export class ExtraKeysBar {
   }
 
   _down(k, e) {
-    this._cancel();
-    const p = { id: e.pointerId, x: e.clientX, y: e.clientY, repeating: false, wait: 0, every: 0 };
+    this.cancelHold();
+    const p = { id: e.pointerId, key: k, x: e.clientX, y: e.clientY, repeating: false, wait: 0, every: 0 };
+    this.touch = p;
     // Held still, an arrow (or del, pgup, pgdn) repeats.
     if (k.repeat) {
       p.wait = setTimeout(() => {
         p.repeating = true;
-        this._fire(k);
-        p.every = setInterval(() => this._fire(k), REPEAT_EVERY);
+        this.mods.pressForKey();
+        this._tapKey(k);
+        if (this.touch === p) p.every = setInterval(() => this._tapKey(k), REPEAT_EVERY);
       }, REPEAT_DELAY);
     }
-    this.touch = p;
   }
 
   _move(e) {
     const p = this.touch;
-    if (p && e.pointerId === p.id && Math.hypot(e.clientX - p.x, e.clientY - p.y) > TAP_SLOP) this._cancel();
+    if (p && e.pointerId === p.id && Math.hypot(e.clientX - p.x, e.clientY - p.y) > TAP_SLOP) this.cancelHold();
   }
 
   _up(k, e) {
     const p = this.touch;
     if (!p || e.pointerId !== p.id) return;
-    this._cancel();
+    this.cancelHold();
     if (!p.repeating && Math.hypot(e.clientX - p.x, e.clientY - p.y) <= TAP_SLOP) this._press(k);
   }
 
   /** The touch on a key is over without a tap (a swipe, or the finger left it): nothing more happens. */
-  _cancel() {
+  cancelHold() {
     const p = this.touch;
     if (!p) return;
     clearTimeout(p.wait);
     clearInterval(p.every);
     this.touch = null;
+    if (p.repeating) this.mods.consume(p.key.code);
   }
 
   _press(k) {
     if (k.mod) { this.mods.tap(k.code); return; }
     if (k.action === 'cad') { this.special('cad'); return; }
-    this._fire(k);
+    this.mods.pressForKey();
+    this._tapKey(k);
+    this.mods.consume(k.code);
   }
 
-  _fire(k) {
-    this.mods.pressForKey();
+  _tapKey(k) {
     this.keyboard.tap(k.code);
-    this.mods.consume(k.code);
     this.onKey?.(k.code);
   }
 
@@ -269,7 +275,7 @@ export class ExtraKeysBar {
   }
 
   show() { this.visible = true; this.el.hidden = false; this.position(); }
-  hide() { this.visible = false; this.el.hidden = true; this.onLayout?.(0); }
+  hide() { this.cancelHold(); this.visible = false; this.el.hidden = true; this.onLayout?.(0); }
   toggle() { if (this.visible) this.hide(); else this.show(); }
 
   /**

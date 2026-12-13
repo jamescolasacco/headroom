@@ -15,6 +15,7 @@ const $ = id => document.getElementById(id);
 let session = null;
 let server = DEFAULT_ACCOUNT_SERVER; // the Headroom service: this page's own origin when it serves the app
 let info = null;                     // its /api/info (sign-up open, Turnstile site key)
+let findingServer = null;
 let signedOutNotice = '';            // shown once on the sign-in card (after deleting the account, …)
 
 const CHEVRON = '<path d="m9 6 6 6-6 6"/>';
@@ -38,21 +39,21 @@ async function main() {
     if (code && !session) codeFlow(code);
   });
 
-  const own = !nativeViewer && await Account.serverInfo(location.origin);
-  // Opened from the offline cache while this page's own server can't be reached: stay with it. Sign-ins and codes
-  // meant for a self-hosted Headroom never go to the public one.
-  if (own || own === undefined) server = location.origin;
-  if (own) info = own;
+  // A slow /api/info mustn't hold the whole page blank. Show saved devices and let
+  // people type right away. Only sending a code or credentials needs the service.
+  findingServer = findServer();
   renderHome();
-  // Headroom Viewer learns the service's details a moment later: "Create account" shows or hides in place.
-  if (!info) Account.serverInfo(server).then(i => { info = i; applyInfo(); });
-
   const refreshed = refreshAccount();
   // Keep the devices (online state) fresh while the home screen is showing.
   const idleRefresh = () => { if (!session && document.visibilityState === 'visible') refreshAccount(); };
   setInterval(idleRefresh, 20000);
   document.addEventListener('visibilitychange', idleRefresh);
 
+  await findingServer;
+  findingServer = null;
+  applyInfo();
+  if (info === undefined) Account.serverInfo(server).then(i => { info = i; applyInfo(); });
+  if (session) return;
   // A guest link: https://<server>/#code=123456789
   if (hash.get('code')) { codeFlow(hash.get('code')); return; }
   // "Open in Safari" from Firefox's Add to Home Screen steps: https://<server>/#install shows Safari's steps here.
@@ -64,6 +65,19 @@ async function main() {
     if (host) connect(host);
   }
   return hash;
+}
+
+async function findServer() {
+  if (!nativeViewer) {
+    const own = await Account.serverInfo(location.origin);
+    // Offline self-hosted viewers stay on their own origin, including on a cold start.
+    if (own || own === undefined) {
+      server = location.origin;
+      info = own;
+      return;
+    }
+  }
+  info = await Account.serverInfo(server);
 }
 
 let identityAt = 0; // when this sign-in last asked who it is (username, picture)
@@ -209,6 +223,7 @@ function rebuildSignIn() { $('signin-slot').replaceChildren(); }
 function applyInfo() {
   const link = $('signin-slot').querySelector('[data-signup]');
   if (link) link.hidden = !!info && !info.signup;
+  for (const button of $('signin-slot').querySelectorAll('.links button')) button.disabled = false;
 }
 
 /** Why this browser can't show a remote screen ('' when it can). */
@@ -359,6 +374,7 @@ async function waitForComputer(host, left) {
     await new Promise(r => setTimeout(r, 3000));
     if (left()) return {};
     const a = await Account.refreshComputers();
+    if (a === undefined && Account.loadAccount()?.deviceId === host.deviceId) continue;
     if (!a) return { signedOut: true };
     const now = Account.accountHosts(a).find(x => x.id === host.id);
     if (!now) { if (!a.error) return { gone: true }; continue; } // (a.error: no list this time, the phone is offline)
@@ -450,7 +466,14 @@ function codeForm({ inline = false, code = '', onDone } = {}) {
     type: 'text', inputmode: 'numeric', autocomplete: 'off', name: 'guest-code', placeholder: '123 456 789', class: 'code-input',
     value: Account.prettyCode(code), spellcheck: 'false',
   });
-  codeIn.addEventListener('input', () => { codeIn.value = Account.prettyCode(codeIn.value); err.textContent = ''; });
+  codeIn.addEventListener('input', () => {
+    // Reformatting a correction in the middle must not jump the caret to the end.
+    const before = codeIn.value.slice(0, codeIn.selectionStart);
+    const caret = Account.prettyCode(before).length;
+    codeIn.value = Account.prettyCode(codeIn.value);
+    codeIn.setSelectionRange(caret, caret);
+    err.textContent = '';
+  });
   const codeField = field('Code', codeIn);
   const nameIn = h('input', { type: 'text', value: pref('headroom.guestName'), name: 'name', placeholder: 'Alex', autocomplete: 'name', maxlength: '40' });
   const nameField = field('Your name', nameIn);
@@ -487,10 +510,16 @@ function codeForm({ inline = false, code = '', onDone } = {}) {
     if (badName) { if (inline) revealName(); nameField.error(badName); nameIn.focus(); return; }
     const restore = busy(submit, 'Connecting…');
     if (!restore) return;
+    const current = () => form.isConnected && !session && (inline ? !$('signed-out').hidden : form.closest('dialog')?.open)
+      && codeIn.value.replace(/\D/g, '') === c && (me || nameIn.value.trim() === name);
     try {
+      if (findingServer) await findingServer;
+      if (!current()) return;
       const { url, info: hi } = await Account.lookUpCode(server, c);
+      if (!current()) return;
       // The ticket is used by the first connection; while they decide, a fresh one waits for a reconnect (session.js).
       const ticket = me ? await Account.joinTicket(acct).catch(() => null) : null;
+      if (!current()) return;
       if (!me) pref('headroom.guestName', name);
       onDone?.();
       codeIn.value = '';
@@ -500,6 +529,7 @@ function codeForm({ inline = false, code = '', onDone } = {}) {
         support: { code: c, name }, ...(me ? { ticket, refreshTicket: () => Account.joinTicket(acct) } : {}),
       });
     } catch (ex) {
+      if (!current()) return;
       if (/code/i.test(ex.message)) { codeField.error(ex.message); codeIn.focus(); } else err.textContent = ex.message;
     } finally { restore(); }
   });
@@ -509,7 +539,9 @@ function codeForm({ inline = false, code = '', onDone } = {}) {
   return form;
 }
 
-function codeFlow(code = '') {
+async function codeFlow(code = '') {
+  if (findingServer) await findingServer;
+  if (session || $('dlg').open) return;
   return dialog((dlg, done) => {
     const form = codeForm({ code, onDone: () => done(true) });
     form.firstField().autofocus = true;
@@ -608,9 +640,9 @@ function signInStep(show, { email = pref('headroom.lastEmail'), notice = '' } = 
     notice ? h('p', { class: 'notice' }, notice) : null,
     ...emailF.nodes, ...passF.nodes, totpWrap, err, submit,
     h('div', { class: 'row-center links' },
-      h('button', { type: 'button', class: 'link', 'data-signup': '', hidden: !!info && !info.signup, onclick: () => nativeViewer && info?.turnstile ? web('#signup')() : show(signUpStep, { email: emailIn.value.trim() }) }, 'Create account'),
+      h('button', { type: 'button', class: 'link', 'data-signup': '', disabled: !!findingServer, hidden: !!info && !info.signup, onclick: () => nativeViewer && info?.turnstile ? web('#signup')() : show(signUpStep, { email: emailIn.value.trim() }) }, 'Create account'),
       h('span', { 'aria-hidden': 'true' }, ' · '),
-      h('button', { type: 'button', class: 'link', onclick: () => nativeViewer && info?.turnstile ? web('#forgot')() : show(forgotStep, { email: emailIn.value.trim() }) }, 'Forgot password?')));
+      h('button', { type: 'button', class: 'link', disabled: !!findingServer, onclick: () => nativeViewer && info?.turnstile ? web('#forgot')() : show(forgotStep, { email: emailIn.value.trim() }) }, 'Forgot password?')));
   form.addEventListener('submit', async e => {
     e.preventDefault();
     err.textContent = '';
@@ -618,8 +650,16 @@ function signInStep(show, { email = pref('headroom.lastEmail'), notice = '' } = 
     if (!pass.value) { passF.error('Enter your password.'); pass.focus(); return; }
     const restore = busy(submit, 'Signing in…');
     if (!restore) return;
+    const credentials = { email: emailIn.value.trim(), password: pass.value, totp: totp.value.trim() || undefined };
     try {
-      await Account.signIn(server, { email: emailIn.value.trim(), password: pass.value, totp: totp.value.trim() || undefined, deviceName: deviceLabel(), platform: platformId() });
+      if (findingServer) await findingServer;
+      // Don't submit a half-edited password if the service took a moment to answer.
+      if (!form.isConnected || session || credentials.email !== emailIn.value.trim()
+        || credentials.password !== pass.value || credentials.totp !== (totp.value.trim() || undefined)) {
+        restore();
+        return;
+      }
+      await Account.signIn(server, { ...credentials, deviceName: deviceLabel(), platform: platformId() });
       restore();
       await signedIn();
     } catch (ex) {

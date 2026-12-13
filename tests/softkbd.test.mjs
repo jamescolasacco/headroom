@@ -72,6 +72,28 @@ function returnWithFocus(k) {
   k.sk.viewportChanged?.();
 }
 
+test('one sticky shortcut uses only the first character of a swipe or dictation result', async t => {
+  const k = await keyboardFor(t);
+  const state = new Map([['ControlLeft', 'once']]);
+  k.sk.ctx.mods = { state, hasActive: () => state.size > 0, pressForKey() {}, consume: () => state.clear() };
+  k.sk.ctx.echo.shortcut = () => {};
+  k.type('año 🎼');
+  assert.deepEqual(k.keys, ['KeyA']);
+  assert.deepEqual(k.sent, [{ t: 'text', s: 'ño 🎼' }]);
+  assert.deepEqual(k.echoed, ['ño 🎼']);
+});
+
+test('a one-shot modifier never skips Unicode and turns the next letter into a shortcut', async t => {
+  const k = await keyboardFor(t);
+  const state = new Map([['ControlLeft', 'once']]);
+  k.sk.ctx.mods = { state, hasActive: () => state.size > 0, consume: () => state.clear() };
+  k.type('🎼 cello');
+  assert.deepEqual(k.sent, [{ t: 'text', s: '🎼 cello' }]);
+  assert.deepEqual(k.echoed, ['🎼 cello']);
+  assert.equal(state.size, 0);
+  assert.deepEqual(k.keys, []);
+});
+
 test('a field that gets its focus back without a keyboard is not typing, and one tap on Keyboard brings one', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const k = await keyboardFor(t);

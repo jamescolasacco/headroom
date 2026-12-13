@@ -119,7 +119,8 @@ public final class TestInput {
             let pixels = e.getIntegerValueField(.scrollWheelEventIsContinuous) != 0
             let dy = Double(e.getIntegerValueField(pixels ? .scrollWheelEventPointDeltaAxis1 : .scrollWheelEventDeltaAxis1))
             let dx = -Double(e.getIntegerValueField(pixels ? .scrollWheelEventPointDeltaAxis2 : .scrollWheelEventDeltaAxis2))
-            change(t, "scroll", ["dx": dx, "dy": dy, "units": pixels ? "pixel" : "line", "flags": TestInputModel.Mods(e.flags).subtracting(.fn).names]) {
+            change(t, "scroll", ["dx": dx, "dy": dy, "x": e.location.x, "y": e.location.y,
+                                 "units": pixels ? "pixel" : "line", "flags": TestInputModel.Mods(e.flags).subtracting(.fn).names]) {
                 $0.scroll(dx: dx, dy: dy)
             }
         default:

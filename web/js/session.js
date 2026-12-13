@@ -42,7 +42,7 @@ export class Session {
     this.videoConfig = null;
     this.lastFrameAt = 0;
     this.frameStats = { receiveMs: 0, encodeMs: 0 };
-    this.keyframeAskedAt = 0;
+    this.keyframeAskedAt = -Infinity;
     this.wakeLock = null;
     this.relative = false;
     this.disposed = false;
@@ -163,9 +163,11 @@ export class Session {
     });
 
     this.touch = new TouchInput({
+      keyboard: this.keyboard,
       conn: this.conn, viewport: this.viewport, cursor: this.cursor, layer, mods: this.mods, onUserGesture, inputAllowed,
       pinch: (...args) => this.mouse.pinch(...args),
       endPinch: cancel => this.mouse.endPinch(cancel),
+      steppedScroll: () => this.steppedScroll,
       ripple: (x, y, kind) => this._ripple(x, y, kind),
       toggleKeyboard: () => this.toggleKeyboard(),
       onPress: () => this.typing.reset(), // a tap's click puts the cursor somewhere else
@@ -193,9 +195,10 @@ export class Session {
     await this.presenter.start();
     if (this.disposed) return;
     this.presenter.receiveFrom(this.conn); // (the socket's worker, if it has one, feeds the video worker itself)
-    this.keyboard.attach();
     this.mouse.attach();
+    // Finish a pending tap before KeyboardInput handles and stops a physical keydown.
     this.touch.attach();
+    this.keyboard.attach();
     if (!isTouchPrimary) sink.focus({ preventScroll: true });
     this._overlay('Connecting…', this.host.support ? '' : this.host.name, true);
     // Headroom Viewer for Windows: its keyboard hook captures Win/Alt+Tab/PrtScn while a session is up. (The Mac
@@ -214,6 +217,7 @@ export class Session {
   /** 'windows' | 'macos': from the host's welcome, else what the account says. */
   get hostOs() { return this.hostInfo?.os || this.host.os || 'windows'; }
   get macHost() { return this.hostOs === 'macos'; }
+  get steppedScroll() { return this.prefs.wheelSteps ?? !this.macHost; }
 
   get inputMode() {
     const m = this.prefs.inputMode;
@@ -433,10 +437,19 @@ export class Session {
     });
     c.addEventListener('fatal', e => {
       const m = e.detail;
+      // A terminal message must be reachable even when a sheet or keyboard was open.
+      closeSheet();
+      this._releaseInput();
+      this.softkbd?.hide();
+      this.extraKeys?.hide();
+      this.typing?.reset();
+      this.clipboard.clear();
+      this._dropHint(false);
+      this.setAudio(false);
+      this.toolbar.refresh();
       const back = [{ label: 'Back', primary: true, onClick: () => this.stop() }];
       if (m.code === 'ended') {
         // The other computer ended it (its Stop, its sign-in removed, Headroom Server quit): no reconnecting.
-        this._releaseInput();
         this._overlay('Session ended', `${m.message || 'The other computer ended the session.'}${this.host.support ? ' To connect again, ask them for a new code.' : ''}`, false, back);
       } else if (this.host.support && (m.code === 'unauthorized' || m.code === 'bad-code' || m.code === 'declined')) {
         // A guest: a wrong or used code, "Decline", or the session ended from the other computer.
@@ -462,9 +475,12 @@ export class Session {
     c.addEventListener('state', e => {
       const { state, attempt, reason } = e.detail;
       if (state === 'reconnecting') {
+        closeSheet();
         this._releaseInput();
         this.typing?.reset();
         this.clipboard.clear();
+        this._dropHint(false);
+        this.toolbar.refresh();
         if (!this._opened && this.host.account) {
           // It was listed as there, but it doesn't answer: it just fell asleep. It's tried again until it's back.
           if (attempt > 2) this.waitingFor('It isn\'t answering.');
@@ -487,6 +503,7 @@ export class Session {
     const was = this.permissions;
     this.permissions = next;
     if (was.clipboard && !next.clipboard) this.clipboard.clear();
+    if (was.files && !next.files) this._dropHint(false);
     // Only the sheet that needed it closes (or More, which lists it): Settings, Displays or Shortcuts stay open.
     const lost = [...(was.clipboard && !next.clipboard ? ['Clipboard'] : []), ...(was.files && !next.files ? ['Files'] : [])];
     if (lost.length && [...lost, 'More'].includes(this.toolbar?._sheetLabel)) closeSheet();
@@ -632,6 +649,7 @@ export class Session {
   // ------------------------------------------------------------------ lifecycle
 
   _releaseInput() {
+    this.extraKeys?.cancelHold();
     this.mouse?.releaseAll();
     this.touch?.releaseAll();
     this.keyboard?.releaseAll();
@@ -640,7 +658,10 @@ export class Session {
   }
 
   _wireLifecycle() {
-    window.addEventListener('blur', () => this.touch.releaseAll(), { signal: this.life.signal });
+    window.addEventListener('blur', () => {
+      this.touch.releaseAll();
+      this.extraKeys.cancelHold();
+    }, { signal: this.life.signal });
     this._onVis = () => {
       if (document.visibilityState === 'hidden') {
         // The keyboard goes with the page; if the phone brings it back, typing picks up again (softkbd).
@@ -658,12 +679,13 @@ export class Session {
     this._onFs = () => this._fullscreenChanged();
     this._onMouseTop = e => { if (e.clientY < 6 && e.pointerType === 'mouse') this.toolbar.peek(2500); };
     // Files dragged over the session are never left to the browser: it would open them in place of the session.
-    this._onDragOver = e => { if (e.dataTransfer?.types?.includes('Files')) { e.preventDefault(); this._dropHint(this.permissions.files); } };
+    this._onDragOver = e => { if (e.dataTransfer?.types?.includes('Files')) { e.preventDefault(); this._dropHint(this.conn.isOpen && this.permissions.files); } };
     this._onDragLeave = e => { if (!e.relatedTarget) this._dropHint(false); };
     this._onDrop = e => {
       this._dropHint(false);
       if (!e.dataTransfer?.types?.includes('Files')) return;
       e.preventDefault();
+      if (!this.conn.isOpen) { toast('Connect before sending files.'); return; }
       if (!this.permissions.files) { toast('File transfer isn\'t allowed'); return; }
       this.toolbar.uploadFiles([...e.dataTransfer.files]);
     };
@@ -929,6 +951,7 @@ export class Session {
     this._offNative?.();
     postNative({ cmd: 'session', active: false });
     closeSheet();
+    this._dropHint(false);
     try { this.keyboard?.detach(); } catch { }
     try { this.mouse?.detach(); } catch { }
     try { this.touch?.detach(); } catch { }

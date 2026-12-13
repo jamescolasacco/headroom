@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { uploadFile, uploadError } from '../web/js/api.js';
+import { listFiles, uploadFile, uploadError } from '../web/js/api.js';
 
 /** Just enough XMLHttpRequest: `respond(status, body)` finishes the request; abort() ends it as a browser does. */
 class FakeXhr {
@@ -41,6 +41,25 @@ test('a refused upload says why in words', async () => {
     await assert.rejects(up, new RegExp(words.replace(/[()]/g, '\\$&')));
   }
   assert.equal(uploadError(0), 'the connection was lost');
+});
+
+test('a successful HTTP response without a save receipt never reports a saved file', async () => {
+  for (const bad of ['<html>offline</html>', '', '{}', '{"error":"not saved"}']) {
+    const up = uploadFile(host, file, '', null);
+    FakeXhr.last.respond(200, bad);
+    await assert.rejects(up, /confirm/);
+  }
+});
+
+test('folder listings reject incomplete responses and allow cancellation when the sheet closes', async t => {
+  const ctl = new AbortController();
+  const responses = ['<html>offline</html>', '{}', '{"entries":[]}', '{"path":"/","entries":[]}'];
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    assert.equal(init.signal, ctl.signal);
+    return new Response(responses.shift());
+  });
+  for (let i = 0; i < 3; i++) await assert.rejects(listFiles(host, '/', ctl.signal), /folder/);
+  assert.deepEqual(await listFiles(host, '/', ctl.signal), { path: '/', entries: [] });
 });
 
 test('stopping an upload aborts the request, even before it starts', async () => {

@@ -286,7 +286,7 @@ try {
       const { presses, mouse, state } = await settle(600);
       const drag = mouse.filter(e => e.type === 'down').at(-1);
       assert.equal(drag.clickState, n, `${n}: the drag's press counts ${n} (${JSON.stringify(presses)})`);
-      assert.equal(presses.length, n === 1 ? 2 : n, JSON.stringify(presses));
+      assert.equal(presses.length, n, JSON.stringify(presses));
       assert.ok(mouse.filter(e => e.type === 'dragged' && e.button === 'left').length >= 3, 'dragged with the left button down');
       assert.deepEqual(state.buttons, []);
       await sleep(600);
@@ -330,6 +330,29 @@ try {
     assert.ok(r.state.scroll.dy < -200, `scrolled down (content follows the fingers up): ${r.state.scroll.dy}`);
     assert.deepEqual(r.presses, [['left', 1]], 'the tap that stopped it clicked too');
     assert.ok(!(await evaluate('__headroomSession.touch.inertia')), 'momentum stopped');
+  });
+
+  await scenario('direct-touch wheel steps reach the Mac at the touched point as discrete lines', async () => {
+    const x = pic.cx, y = pic.cy - 20;
+    const at = await remoteAt(x, y);
+    await setMode('touch');
+    await evaluate("__headroomSession.setPref('wheelSteps', true)");
+    try {
+      await two(x, y, 16, 0);
+      const r = await settle();
+      const scroll = r.ev.filter(e => e.kind === 'scroll');
+      assert.ok(scroll.length);
+      for (const e of scroll) {
+        assert.equal(e.units, 'line');
+        assert.equal(e.dx, -1);
+        assert.equal(e.dy, 0);
+        assert.ok(near(e, at, 2), 'the scroll hit the original two-finger centroid');
+      }
+      assert.deepEqual(r.presses, []);
+    } finally {
+      await evaluate("__headroomSession.setPref('wheelSteps', null)");
+      await setMode('trackpad');
+    }
   });
 
   await scenario('three-finger tap opens and closes the keyboard; sends nothing', async () => {
@@ -393,8 +416,6 @@ try {
     await tap(p.x, p.y); await sleep(110); await tap(p.x + 4, p.y - 3);
     r = await settle(700);
     assert.deepEqual(r.presses, [['left', 1], ['left', 2]]);
-    // A drag within a second of that click would start a few points along (touch.js CLICK_APART_MS): settle() alone
-    // can take 700 or 1050 ms, by when the double tap's held click is let go.
     await sleep(500);
     await mark();
     const to = { x: p.x + 70, y: p.y + 20 };

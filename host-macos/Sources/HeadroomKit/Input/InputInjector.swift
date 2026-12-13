@@ -159,18 +159,27 @@ public final class InputInjector {
     /// Wheel in Windows units (120 = one notch; fractions allowed). +dy scrolls up, +dx scrolls right.
     /// Sent as continuous pixel scrolling: the client maps ~100 px of pixel scrolling to 120 units, so
     /// dividing by 1.2 gives back the viewer's own scroll distance.
-    public func wheel(_ dx: Int, _ dy: Int) {
+    public func wheel(_ dx: Int, _ dy: Int, stepped: Bool = false) {
         moveOrder.with { $0.barrier = $0.latest }
         queue.async { [self] in
-            wheelAccX += Double(dx) / 1.2
-            wheelAccY += Double(dy) / 1.2
-            let px = Int32(wheelAccX.rounded(.towardZero)), py = Int32(wheelAccY.rounded(.towardZero))
-            guard px != 0 || py != 0 else { return }
-            wheelAccX -= Double(px)
-            wheelAccY -= Double(py)
+            let x, y: Int32
+            if stepped {
+                x = Int32(dx / 120)
+                y = Int32(dy / 120)
+            } else {
+                wheelAccX += Double(dx) / 1.2
+                wheelAccY += Double(dy) / 1.2
+                x = Int32(wheelAccX.rounded(.towardZero))
+                y = Int32(wheelAccY.rounded(.towardZero))
+                wheelAccX -= Double(x)
+                wheelAccY -= Double(y)
+            }
+            guard x != 0 || y != 0 else { return }
             // wheel1: +up; wheel2: +left (so a rightward scroll is negative).
-            let e = CGEvent(scrollWheelEvent2Source: source, units: .pixel, wheelCount: 2, wheel1: py, wheel2: -px, wheel3: 0)
-            e?.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
+            let e = CGEvent(scrollWheelEvent2Source: source, units: stepped ? .line : .pixel, wheelCount: 2, wheel1: y, wheel2: -x, wheel3: 0)
+            // The preceding queued move selected the target. The system cursor may still be catching up.
+            e?.location = clickPosition
+            e?.setIntegerValueField(.scrollWheelEventIsContinuous, value: stepped ? 0 : 1)
             e?.flags = modifierFlags
             post(e)
         }

@@ -145,6 +145,8 @@ export const joinTicket = a => call(a.server, '/api/account/ticket', { method: '
 
 // ------------------------------------------------------------------ devices
 
+let deviceRefresh = 0;
+
 /**
  * Refreshes the account's devices. Returns the account (updated); null when this sign-in ended elsewhere (signed
  * out from another browser, password reset, account deleted), and then it's forgotten here; or undefined when this
@@ -153,8 +155,12 @@ export const joinTicket = a => call(a.server, '/api/account/ticket', { method: '
 export async function refreshComputers() {
   const started = loadAccount();
   if (!started) return null;
-  // Signing out (or in as someone else) while this request was out wins: never save the old sign-in back.
-  const current = () => { const a = loadAccount(); return a && a.token === started.token ? a : null; };
+  // Foreground, periodic and manual refreshes can overlap. Only the latest can update the tiles.
+  const request = ++deviceRefresh;
+  const current = () => {
+    const a = loadAccount();
+    return request === deviceRefresh && a?.token === started.token ? a : null;
+  };
   try {
     const { computers } = await call(started.server, '/api/account/computers', { token: started.token });
     const a = current();
@@ -183,7 +189,7 @@ function trustPins(computers) {
   const pins = [];
   for (const c of computers) {
     if (!c.spki) continue;
-    for (const u of c.urls) {
+    for (const u of Array.isArray(c.urls) ? c.urls : []) {
       try { pins.push({ host: new URL(u).hostname, spki: c.spki, fingerprint: c.fingerprint, subject: c.name }); } catch { }
     }
   }
@@ -194,9 +200,10 @@ function trustPins(computers) {
 export function accountHosts(a = loadAccount()) {
   if (!a) return [];
   return a.computers.map(c => ({
-    id: c.hostId || c.id, hostId: c.hostId, name: c.name, os: c.os, token: c.token, computerId: c.id,
+    id: c.hostId || c.id, hostId: c.hostId, name: typeof c.name === 'string' && c.name.trim() ? c.name : 'Remote computer',
+    os: c.os, token: c.token, computerId: c.id,
     urls: Array.isArray(c.urls) ? c.urls.filter(u => typeof u === 'string') : [], relayUrl: c.relayId ? `${a.server}/r/${c.relayId}` : null, relayOnline: !!c.relayOnline,
-    lastUrl: c.lastUrl, online: c.online, lastSeen: c.lastSeen, account: true,
+    lastUrl: typeof c.lastUrl === 'string' ? c.lastUrl : undefined, online: c.online, lastSeen: c.lastSeen, account: true,
     deviceId: a.deviceId, deviceName: a.deviceName, lastConnected: c.lastConnected || 0, viewOnly: c.viewOnly,
   }));
 }
@@ -289,13 +296,17 @@ export const prettyCode = c => String(c || '').replace(/\D/g, '').slice(0, 9).re
  */
 export async function lookUpCode(server, code) {
   const slot = code.slice(0, 4);
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), 10000);
   let r, data;
   try {
-    r = await fetch(`${server}/c/${slot}/api/info`, { cache: 'no-store' });
-    data = await r.json().catch(() => ({}));
+    r = await fetch(`${server}/c/${slot}/api/info`, { cache: 'no-store', signal: ctl.signal });
+    data = await r.json() || {};
+    if (r.ok && !data?.host?.id) throw new Error('No computer found');
   } catch {
+    if (ctl.signal.aborted) throw new Error('The computer took too long to answer. Try connecting again.');
     throw new Error('Can\'t reach Headroom right now. Check your connection.');
-  }
+  } finally { clearTimeout(timer); }
   if (!r.ok) throw new Error(data.message || (data.error === 'bad-code' ? 'That code isn\'t valid. Check it, or ask for a new one.' : `Something went wrong (${r.status}).`));
   return { url: `${server}/c/${slot}`, info: data };
 }
