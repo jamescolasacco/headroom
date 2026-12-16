@@ -13,6 +13,8 @@ public static class Wire
     public const byte CursorPosition = 0x02;
     public const byte AudioPacket = 0x03;
     public const byte CursorShape = 0x05;
+    /// <summary>A watch stream's cursor: position, visibility and shape, with the host time they were so (docs/PROTOCOL.md).</summary>
+    public const byte CursorTimedType = 0x06;
 
     // client -> host
     public const byte MouseAbs = 0x10;
@@ -72,6 +74,19 @@ public static class Wire
         b[1] = (byte)(visible ? 1 : 0);
         BinaryPrimitives.WriteInt32LittleEndian(b.AsSpan(4), x);
         BinaryPrimitives.WriteInt32LittleEndian(b.AsSpan(8), y);
+        return b;
+    }
+
+    /// <summary>[0] type, [1] flags (1 = visible), [2..3] reserved, [4..7] shape id, [8..11] x, [12..15] y, [16..23] host µs.</summary>
+    public static byte[] CursorTimed(int x, int y, bool visible, uint shapeId, long us)
+    {
+        var b = new byte[24];
+        b[0] = CursorTimedType;
+        b[1] = (byte)(visible ? 1 : 0);
+        BinaryPrimitives.WriteUInt32LittleEndian(b.AsSpan(4), shapeId);
+        BinaryPrimitives.WriteInt32LittleEndian(b.AsSpan(8), x);
+        BinaryPrimitives.WriteInt32LittleEndian(b.AsSpan(12), y);
+        BinaryPrimitives.WriteInt64LittleEndian(b.AsSpan(16), us);
         return b;
     }
 

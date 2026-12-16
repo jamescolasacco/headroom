@@ -149,10 +149,10 @@ export class SocketCore {
     // Ack on arrival: the host uses this for flow control + delivery-rate/RTT estimates.
     const ws = this.sockets.get(id);
     if (ws?.readyState === OPEN) ws.send(frameAck(f.frameId));
-    const meta = { type: 'frame', id, frameId: f.frameId, epoch: f.epoch, key: f.key, captureUs: f.captureUs, encodeMs: f.encodeMs, receiveMs: f.receiveMs };
+    const meta = { type: 'frame', id, frameId: f.frameId, epoch: f.epoch, key: f.key, refine: f.refine, at: f.at, captureUs: f.captureUs, encodeMs: f.encodeMs, receiveMs: f.receiveMs };
     if (this.video) {
       // Timestamps only need to be monotonic for the decoder: the host's capture clock (µs).
-      this.video.port.postMessage({ type: 'chunk', epoch: f.epoch, frameId: f.frameId, key: f.key, data: f.data.buffer, ts: f.captureUs }, [f.data.buffer]);
+      this.video.port.postMessage({ type: 'chunk', epoch: f.epoch, frameId: f.frameId, key: f.key, refine: f.refine, at: f.at, data: f.data.buffer, ts: f.captureUs }, [f.data.buffer]);
       this.post(meta); // (the page's numbers: no picture)
     } else {
       meta.data = f.data;

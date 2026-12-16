@@ -167,7 +167,17 @@ final class ScreenCaptureSource: CaptureSource, SCStreamOutput, SCStreamDelegate
               let raw = atts.first?[.status] as? Int, let st = SCFrameStatus(rawValue: raw) else { return }
         // .idle = nothing changed (no image); .blank/.suspended = display asleep or capture paused.
         guard st == .complete, let pb = CMSampleBufferGetImageBuffer(sb) else { return }
-        publish(pb)
+        publish(pb, capturedUs: Self.capturedUs(sb))
+    }
+
+    /// When the screen looked like this frame, on Clock's µs: its presentation time is on the host clock, as the sound's
+    /// is (AudioService), so picture and sound captured together carry the same time. Nil if it makes no sense.
+    static func capturedUs(_ sb: CMSampleBuffer) -> Int64? {
+        let pts = CMSampleBufferGetPresentationTimeStamp(sb)
+        guard pts.isNumeric else { return nil }
+        let age = CMTimeConvertScale(CMTimeSubtract(CMClockGetTime(CMClockGetHostTimeClock()), pts), timescale: 1_000_000, method: .roundHalfAwayFromZero)
+        guard age.isNumeric, age.value > -50_000, age.value < 1_000_000 else { return nil }
+        return Clock.nowUs - max(0, age.value)
     }
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {

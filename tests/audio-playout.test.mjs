@@ -7,7 +7,7 @@
 // underrun, a value between frames is resampling, anything else was altered (a fade).
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { Playout, decodePcm24, PLAYOUT_DEFAULTS } from '../web/js/audio/playout.js';
+import { Playout, WATCH_LIMITS, decodePcm24, PLAYOUT_DEFAULTS } from '../web/js/audio/playout.js';
 
 const W = 2097152, S = 1 / 8388608;
 function dec(l, r) {
@@ -517,4 +517,58 @@ test('standard mode keeps the old messages working: PCM without a seq, and the o
     p.render(a); ref.process(b);
     assert.deepEqual(a, b);
   }
+});
+
+// ------------------------------------------------------------------------------------------- watch streams
+
+test('a watch stream jumps back to live after a stall in sound, then keeps its usual delay (not the stall\'s)', () => {
+  const r = rng(7);
+  const stall = at => (at > 40000 && at < 40900 ? 40900 : 0); // one 900 ms stall at 40 s
+  const arr = arrivals(9000, { delay: () => 40 + 40 * r(), stall, linkMs: 0.4 });
+  const seen = [];
+  const res = run({ arr, kind: () => 'sound', opts: { ...WATCH_LIMITS }, warmMs: 0,
+    onQuantum: (p, f) => { if (f % 4800 === 0) seen.push([f / 48, p.stats(), p.clock()]); } });
+  assert.equal(res.c.nan, 0);
+  assert.ok(res.st.skips >= 1, `the stall's backlog was skipped (${res.st.skips} skips, ${res.st.skippedMs} ms)`);
+  const at = ms => seen.find(([t]) => t >= ms);
+  const before = at(39000)[1], after = at(50000)[1], later = at(85000)[1];
+  assert.ok(after.targetMs < before.targetMs + 60, `the stall didn't raise the delay: ${before.targetMs} -> ${after.targetMs} ms`);
+  assert.ok(later.targetMs < before.targetMs + 60, `nor later: ${later.targetMs} ms`);
+  assert.ok(Math.max(...seen.map(([t, s]) => (t > 45000 ? s.bufferedMs : 0))) <= 500, 'never more than 500 ms behind once caught up');
+  // The clock: the host moment of what plays next, moving with the output while it plays.
+  const [t1, , c1] = at(60000), [t2, , c2] = at(61000);
+  assert.ok(c1.playing && c2.playing);
+  assert.ok(Math.abs((c2.hostUs - c1.hostUs) / 1000 - (t2 - t1)) < 30, `the clock moves with the output: ${(c2.hostUs - c1.hostUs) / 1000} ms in ${t2 - t1} ms`);
+});
+
+test('a watch stream never lets its target pass 500 ms, and takes its picture\'s extra delay in silence', () => {
+  const r = rng(11);
+  const arr = arrivals(6000, { delay: () => 30 + 300 * r() * r() }); // a path with a long jitter tail
+  const res = run({ arr, kind: k => (music(k) ? 'sound' : 'silence'), opts: { ...WATCH_LIMITS }, warmMs: 20000,
+    onQuantum: (p, f) => { if (f === 30000 * 48) p.setExtra(150); } });
+  none(res);
+  assert.ok(res.buf.max <= 510, `buffered at most ${res.buf.max} ms (the cap, and at most a packet arriving)`);
+  assert.equal(res.st.extraMs, 150);
+  assert.ok(res.st.maxDelayMs === 500);
+});
+
+test('catchUp() skips to the target at once, in sound (control given back: live)', () => {
+  const r = rng(3);
+  const arr = arrivals(3000, { delay: () => 20 + 10 * r() });
+  let before = null, after = null;
+  const res = run({ arr, kind: k => (music(k) ? 'sound' : 'silence'), opts: { ...WATCH_LIMITS }, warmMs: 0,
+    onQuantum: (p, f) => {
+      if (f === 5000 * 48) p.setExtra(250);         // the picture needs more: taken in the next silence (7-8 s)
+      if (f === 10496 * 48) {                         // mid-sound (8-11 s): control given back, live again at once
+        before = p.stats();
+        p.setExtra(0); p.setLimits(null); p.catchUp();
+      }
+      if (f === 10752 * 48) after = p.stats();
+    } });
+  assert.equal(res.c.nan, 0);
+  assert.ok(before.bufferedMs > 300, `the extra delay was taken in silence: ${before.bufferedMs} ms buffered`);
+  assert.equal(after.skips, before.skips + 1, 'one crossfaded skip, right away');
+  assert.ok(after.skippedMs - before.skippedMs > 150, `skipped ${after.skippedMs - before.skippedMs} ms`);
+  assert.ok(after.bufferedMs < 200, `then about the live target: ${after.bufferedMs} ms`);
+  assert.equal(after.maxDelayMs, 0, 'the live stream\'s limits');
 });

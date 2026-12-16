@@ -20,9 +20,11 @@ JSON control messages, and binary frames carry media and input. Binary layouts a
                      "primary": true, "refreshHz": 60, "scale": 1.5, "rotation": 0 } ],
      "device": { "id", "name" },
      "permissions": { "input": true, "clipboard": true, "files": true, "audio": true },
-     "limits": { "maxFps": 60, "maxBitrateKbps": 40000 }, "elevated": false, "hostTimeUs": 123 }
+     "limits": { "maxFps": 60, "maxBitrateKbps": 40000 }, "elevated": false, "hostTimeUs": 123, "watch": 1 }
    ```
    Error codes are `unauthorized`, `rate-limited` (with `retryAfter` in seconds) and `bad-request`.
+   `watch` (1) says the host can send a session that can't control the watch stream (section 7); older hosts leave
+   it out.
 
    Guest codes ([RELAY.md](RELAY.md)): through the relay's code path (`/c/<slot>/ws`) only, `hello` carries
    `"support": {"code", "name"}` instead of `token`. The host sends `{"t":"pending","message"}` (repeated every 20 s)
@@ -103,6 +105,11 @@ The host sends the cursor separately so the client can draw it locally with no l
   When `w == 0`, the client should reuse the cached shape with that `id`. The id is a content hash.
 - **`0x02` cursor position**: `[0x02][u8 flags: 1=visible][u16 rsv][i32 x][i32 y]`, in source-monitor
   pixels relative to the monitor's top-left corner.
+- **`0x06` timed cursor** (the watch stream only, in place of `0x02`):
+  `[0x06][u8 flags: 1=visible][u16 rsv][u32 shape id][i32 x][i32 y][i64 host µs]`, whenever the position, the
+  visibility or the shape changes, and once when the watch stream starts. The time is on the same host clock as the
+  video's capture times; the client applies all three together when the picture of that moment is on screen. `0x05`
+  shapes still come as above (on a watch stream the client keeps them by id and shows them when a `0x06` names one).
 
 ## 4. Input (client → host)
 
@@ -201,3 +208,25 @@ The WebSocket upgrade is accepted on any request of a keep-alive connection, not
 CORS on `/api/*` is `*` because auth uses bearer tokens, not cookies. The host also answers Chrome's
 Private Network Access preflight. Failed authentication is rate-limited per IP: 5 free attempts, then
 exponential backoff up to 15 minutes, plus a global cap.
+
+## 7. Watch stream (view only)
+
+A session that can't control (a guest accepted with View only, or a device set to view only) has nothing to answer
+in a hurry, so it can trade a little delay for a stream that is in sync and complete, like a stream in a voice call.
+
+- After `welcome` with `"watch": 1`, a client that can play it sends `{"t":"watch","on":true}` (`false` takes it
+  back). The stream is a watch stream while the client asks for it **and** the session has no input permission, on
+  both sides: giving control (`permissions` with `input: true`) turns it back into the normal stream at once, and
+  taking control away turns it into a watch stream again. Nothing else in the protocol changes, so a watch stream
+  needs no new `start`.
+- **Host:** the cursor comes as `0x06` (timed). Frames are never skipped because the path is busy for a moment: they
+  queue while the oldest frame queued or unacknowledged is under 250 ms old, and the bitrate comes down first (a
+  watch stream backs off at 15 ms of queueing, and while a session in control on the same computer is congested, so
+  control always comes first). Only at the lowest bitrate does the frame rate give way. Frames still waiting to be
+  sent 500 ms after capture are dropped and the next frame is a keyframe: the client is jumping to live anyway.
+- **Client:** asks for sound with `priority: true` (a watch stream's sound is never dropped), and plays picture,
+  sound and cursor on one clock: each at its capture time plus one delay. Without sound the delay is sized from the
+  video frames' arrivals (lateness over the fastest frame of the last 2 s; 120 ms at least, 500 ms at most); with
+  sound on, the sound's playout is the clock and the picture follows it, and the picture's own need is the sound's
+  floor. Lateness more than 300 ms past the delay is not waited for: the client jumps to live (frames decoded but
+  not shown, sound skipped with a crossfade).

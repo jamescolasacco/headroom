@@ -19,7 +19,7 @@ export function bundleSource() {
   const body = playout.replace(/^export (?=(const|let|function|class) )/gm, '');
   assert.doesNotMatch(body, /^\s*export\b/m, 'every export of playout.js is a plain declaration');
   const imports = worklet.match(/^import .*$/gm) || [];
-  assert.deepEqual(imports, ["import { Playout, decodePcm24 } from './playout.js';"], 'worklet.js imports only the playout');
+  assert.deepEqual(imports, ["import { Playout, decodePcm24, WATCH_LIMITS } from './playout.js';"], 'worklet.js imports only the playout');
   const proc = worklet.replace(/^import .*\n/m, '');
   return '// GENERATED from playout.js + worklet.js (UPDATE_AUDIO_BUNDLE=1 node --test tests/audio-player.test.mjs): edit those.\n' +
     '// For AudioWorklets that can\'t import modules: Safari 14 (runs worklet scripts as classic scripts) and Firefox\n' +
@@ -280,7 +280,7 @@ test('the player plays lossless without an Opus decoder, falls back to the one-f
   assert.equal(stats.bufferedMs, 120);
   assert.equal(p.stats.bufferedMs, 120);
   p.configure({ priority: false });
-  assert.deepEqual(node.port.sent.at(-1), { type: 'config', priority: false });
+  assert.deepEqual(node.port.sent.at(-1), { type: 'config', priority: false, watch: false });
   p.close();
   assert.equal(p.ctx, null);
   assert.equal(p.stats, null);

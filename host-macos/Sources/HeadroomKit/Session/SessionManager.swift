@@ -12,6 +12,19 @@ public enum SessionManager {
 
     public static var active: [ClientSession] { lock.lock(); defer { lock.unlock() }; return sessions }
 
+    /// Until when a session in control was congested lately: watch streams give way meanwhile (WatchFlow).
+    private static var controlCongestedUntilUs: Int64 = 0
+
+    /// A session in control is congested (its bitrate is coming down): watch streams on this computer back off too.
+    static func noteControlCongestion(nowUs: Int64) {
+        lock.lock(); controlCongestedUntilUs = nowUs + 2_000_000; lock.unlock()
+    }
+
+    static func controlCongested(nowUs: Int64) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return nowUs < controlCongestedUntilUs
+    }
+
     public static func onChanged(_ fn: @escaping () -> Void) {
         lock.lock(); changedHandlers.append(fn); lock.unlock()
     }

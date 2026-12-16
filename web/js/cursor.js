@@ -57,7 +57,8 @@ export class CursorRenderer {
     this._layout();
   }
 
-  setShape({ id, w, h, hotX, hotY, rgba }) {
+  /** A shape from the computer, shown now (or only kept, `show` false: a watch stream shows it at its moment). */
+  setShape({ id, w, h, hotX, hotY, rgba }, show = true) {
     let s = this.shapes.get(id);
     if (rgba) {
       if (!w || !h || w > 512 || h > 512 || rgba.length !== w * h * 4) return;
@@ -70,6 +71,15 @@ export class CursorRenderer {
       this.shapes.set(id, s);
       if (this.shapes.size > 64) this.shapes.delete(this.shapes.keys().next().value);
     }
+    if (show) this._use(s);
+  }
+
+  /** A shape kept earlier, by its id (a watch stream's timed report names it). */
+  showShape(id) {
+    this._use(this.shapes.get(id));
+  }
+
+  _use(s) {
     if (s && this.current === s) return;
     // Older hosts sometimes refer to an evicted shape. Never leave the previous tool's cursor in its place.
     this.current = s || null;

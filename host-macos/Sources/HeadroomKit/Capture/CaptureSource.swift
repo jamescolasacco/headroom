@@ -25,6 +25,7 @@ public class CaptureSource: NSObject {
     private let lock = NSLock()
     private var signals: [AutoResetEvent] = []
     private var latestBuffer: CVPixelBuffer?
+    private var latestCapturedUs: Int64 = 0 // when the screen looked like it (Clock µs)
     private var version: Int64 = 0
     private var gen: Int64 = 0
     private var statusValue: CaptureStatus = .starting
@@ -59,6 +60,11 @@ public class CaptureSource: NSObject {
     public var latest: CVPixelBuffer? { lock.lock(); defer { lock.unlock() }; return latestBuffer }
     /// The newest frame with its version, read together: a picture is never taken for the one before it.
     public var latestAndVersion: (CVPixelBuffer, Int64)? { lock.lock(); defer { lock.unlock() }; return latestBuffer.map { ($0, version) } }
+    /// The newest frame with its version and when the screen looked like it (Clock µs): the time its sound has too.
+    public var latestFrame: (buffer: CVPixelBuffer, version: Int64, capturedUs: Int64)? {
+        lock.lock(); defer { lock.unlock() }
+        return latestBuffer.map { ($0, version, latestCapturedUs) }
+    }
 
     public func subscribe() -> AutoResetEvent {
         let ev = AutoResetEvent(true)
@@ -75,12 +81,15 @@ public class CaptureSource: NSObject {
         for e in s { e.set() }
     }
 
-    /// A new image: becomes `latest`, bumps the version and wakes the pipelines.
-    func publish(_ pb: CVPixelBuffer) {
+    /// A new image: becomes `latest`, bumps the version and wakes the pipelines. `capturedUs`: when the screen looked
+    /// like it (Clock µs; nil: now).
+    func publish(_ pb: CVPixelBuffer, capturedUs: Int64? = nil) {
+        let now = Clock.nowUs
         lock.lock()
         let w = CVPixelBufferGetWidth(pb), h = CVPixelBufferGetHeight(pb)
         if let old = latestBuffer, CVPixelBufferGetWidth(old) != w || CVPixelBufferGetHeight(old) != h { gen += 1 }
         latestBuffer = pb
+        latestCapturedUs = min(now, capturedUs ?? now)
         version += 1
         lock.unlock()
         signalAll()
