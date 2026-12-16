@@ -12,22 +12,12 @@ on:
 permissions:
   contents: read
 
-# Build the exact reviewed revision for the one-time v0.4.16 release.
-env:
-  BUILD_REF: >-
-    ${{ github.event_name == 'push' && github.repository == 'jamescolasacco/headroom' &&
-        github.ref == 'refs/heads/master' && github.event.before == 'fb93f145462be4162a69aacdaeca7ed4c217aacb' &&
-        github.event.head_commit.message == 'Publish Headroom 0.4.16' &&
-        github.event.before || github.sha }}
-
 jobs:
   checks:
     name: Account server and web client
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-        with:
-          ref: ${{ env.BUILD_REF }}
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -67,8 +57,6 @@ jobs:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
-        with:
-          ref: ${{ env.BUILD_REF }}
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -166,8 +154,6 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-        with:
-          ref: ${{ env.BUILD_REF }}
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -278,17 +264,13 @@ jobs:
 
   release:
     name: Publish release
-    if: >-
-      startsWith(github.ref, 'refs/tags/v') ||
-      (github.event_name == 'push' && github.repository == 'jamescolasacco/headroom' && github.ref == 'refs/heads/master' && github.event.before == 'fb93f145462be4162a69aacdaeca7ed4c217aacb' && github.event.head_commit.message == 'Publish Headroom 0.4.16')
+    if: startsWith(github.ref, 'refs/tags/v')
     needs: [checks, macos, windows]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@v4
-        with:
-          ref: ${{ env.BUILD_REF }}
       - uses: actions/download-artifact@v4
         with:
           path: release
@@ -299,17 +281,10 @@ jobs:
           P12: ${{ secrets.MACOS_SIGN_P12 }}
           P12_PASSWORD: ${{ secrets.MACOS_SIGN_PASSWORD }}
         run: |
-          tag="$GITHUB_REF_NAME"
-          if [[ "$GITHUB_REF" == refs/heads/master ]]; then
-            tag=v0.4.16
-            test "$(git rev-parse HEAD)" = "fb93f145462be4162a69aacdaeca7ed4c217aacb"
-            existing="$(git ls-remote --refs origin "refs/tags/$tag")"
-            test -z "$existing"
-          fi
           cd release
           # What the apps' updaters read first: the version, and which download is whose.
           printf '{"version":"%s","mac":"Headroom-macOS.zip","windowsServer":"Headroom-Server-Setup.exe","windowsViewer":"Headroom-Viewer-Setup.exe","release":"https://github.com/%s/releases/tag/%s"}\n' \
-            "${tag#v}" "$GITHUB_REPOSITORY" "$tag" > update.json
+            "${GITHUB_REF_NAME#v}" "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME" > update.json
           sha256sum * > SHA256SUMS.txt
           cat SHA256SUMS.txt
           if [ -n "$P12" ]; then
@@ -327,5 +302,5 @@ jobs:
           elif [ -f ../assets/headroom-signing.cer ]; then
             echo "::error::MACOS_SIGN_P12 isn't set, but assets/headroom-signing.cer exists: the apps would refuse this release"; exit 1
           fi
-          gh release create "$tag" --target "$(git rev-parse HEAD)" --repo "$GITHUB_REPOSITORY" --title "Headroom ${tag#v}" \
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "Headroom ${GITHUB_REF_NAME#v}" \
             --notes-file ../.github/RELEASE_NOTES.md *
