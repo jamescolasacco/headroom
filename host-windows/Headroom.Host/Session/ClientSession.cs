@@ -76,8 +76,9 @@ public sealed class ClientSession : IVideoSink
     /// <summary>Closing: gone for everyone else at once, though its loops take a moment to stop before Cleanup.</summary>
     private volatile bool _leaving;
     private VideoPipeline? _pipeline;
+    private readonly object _cursorGate = new();
     private CaptureSource? _cursorSource;
-    private readonly HashSet<uint> _sentShapes = new();
+    private readonly CursorShapeCache _sentShapes = new();
     private volatile bool _viewOnly;
     private volatile SessionRights _rights = new(false, false, false, false);
     private readonly object _rightsGate = new();
@@ -776,18 +777,24 @@ public sealed class ClientSession : IVideoSink
 
     private void AttachCursor()
     {
-        // Pipeline attaches its capture source asynchronously; poll briefly from the tick loop.
-        var src = _pipeline?.Source;
-        if (src == null || ReferenceEquals(src, _cursorSource)) return;
-        DetachCursor();
-        _cursorSource = src;
-        src.CursorMoved += OnCursorMoved;
-        src.CursorShapeChanged += OnCursorShape;
-        if (src.Shape != null) OnCursorShape(src, src.Shape);
-        OnCursorMoved(src);
+        // The pipeline, tick loop and capture callbacks run on different threads. Keep the
+        // initial snapshot and subsequent cache updates in the same order as the control queue.
+        lock (_cursorGate)
+        {
+            if (_leaving || _closed) return;
+            var src = _pipeline?.Source;
+            if (ReferenceEquals(src, _cursorSource)) return;
+            DetachCursorLocked();
+            if (src == null) return;
+            _cursorSource = src;
+            src.CursorMoved += OnCursorMoved;
+            src.CursorShapeChanged += OnCursorShape;
+            if (src.Shape is { } shape) OnCursorShape(src, shape);
+            OnCursorMoved(src);
+        }
     }
 
-    private void DetachCursor()
+    private void DetachCursorLocked()
     {
         if (_cursorSource == null) return;
         _cursorSource.CursorMoved -= OnCursorMoved;
@@ -795,10 +802,24 @@ public sealed class ClientSession : IVideoSink
         _cursorSource = null;
     }
 
+    private bool IsCurrentCursor(CaptureSource src) =>
+        ReferenceEquals(src, _cursorSource) && ReferenceEquals(src, _pipeline?.Source) && !_leaving && !_closed;
+
     private void OnCursorMoved(CaptureSource src)
     {
-        if (Watching) EnqueueBinary(Wire.CursorTimed(src.CursorX, src.CursorY, src.CursorVisible, src.Shape?.Id ?? 0, NowUs));
-        else EnqueueBinary(Wire.CursorPos(src.CursorX, src.CursorY, src.CursorVisible));
+        lock (_cursorGate)
+        {
+            if (!IsCurrentCursor(src)) return;
+            SendCursorPositionLocked(src);
+        }
+    }
+
+    /// <summary>The cursor as this stream sends it: timed on a watch stream (0x06), as it is otherwise. Under _cursorGate.</summary>
+    private void SendCursorPositionLocked(CaptureSource src)
+    {
+        var cursor = src.Cursor;
+        if (Watching) EnqueueBinary(Wire.CursorTimed(cursor.X, cursor.Y, cursor.Visible, src.Shape?.Id ?? 0, NowUs));
+        else EnqueueBinary(Wire.CursorPos(cursor.X, cursor.Y, cursor.Visible));
     }
 
     /// <summary>Whether this is a watch stream now.</summary>
@@ -824,7 +845,10 @@ public sealed class ClientSession : IVideoSink
         if (!changed) return;
         Log.Info("session", active ? $"{Id}: watch stream (view only: in sync, a little behind live)" : $"{Id}: live stream");
         if (!active && DropUnsentVideo(null).Count > 0) _pipeline?.RequestKeyframe();
-        if (_cursorSource is { } src) OnCursorMoved(src); // the cursor as this stream sends it
+        lock (_cursorGate) // the cursor as this stream sends it
+        {
+            if (_cursorSource is { } src && IsCurrentCursor(src)) SendCursorPositionLocked(src);
+        }
     }
 
     /// <summary>
@@ -847,13 +871,13 @@ public sealed class ClientSession : IVideoSink
 
     private void OnCursorShape(CaptureSource src, CursorShape shape)
     {
-        bool cached;
-        lock (_sentShapes) cached = !_sentShapes.Add(shape.Id);
-        EnqueueBinary(cached
-            ? Wire.CursorShapeMessage(shape.Id, 0, 0, 0, 0, null)
-            : Wire.CursorShapeMessage(shape.Id, shape.Width, shape.Height, shape.HotX, shape.HotY, shape.Rgba));
-        // A watch stream shows it at its moment, with the position then.
-        if (Watching) EnqueueBinary(Wire.CursorTimed(src.CursorX, src.CursorY, src.CursorVisible, shape.Id, NowUs));
+        lock (_cursorGate)
+        {
+            if (!IsCurrentCursor(src) || !ReferenceEquals(shape, src.Shape)) return;
+            EnqueueBinary(_sentShapes.Message(shape));
+            // A watch stream shows it at its moment, with the position then.
+            if (Watching) SendCursorPositionLocked(src);
+        }
     }
 
     // ------------------------------------------------------------------------------------------- clipboard / audio
@@ -2088,7 +2112,7 @@ public sealed class ClientSession : IVideoSink
         lock (_streamGate) _startJson = null;
         if (_pings != null) _pings.Pong = null;
         InputInjector.Instance.ReleaseAll(_input);
-        DetachCursor();
+        lock (_cursorGate) DetachCursorLocked();
         lock (_audioGate)
         {
             if (_audioEnabled) AudioService.Instance.Unsubscribe(_onAudio);

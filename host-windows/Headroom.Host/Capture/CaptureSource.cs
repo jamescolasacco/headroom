@@ -95,10 +95,13 @@ public sealed class CaptureSource : IDisposable
     public bool HasImage => _workShared != null && FrameVersion > 0;
 
     // Cursor state (desktop coordinates relative to the monitor's top-left).
-    public int CursorX { get; private set; }
-    public int CursorY { get; private set; }
-    public bool CursorVisible { get; private set; }
-    public CursorShape? Shape { get; private set; }
+    private readonly DesktopCursor _cursor = new();
+    internal (int X, int Y, bool Visible) Cursor => _cursor.Position;
+    public int CursorX => Cursor.X;
+    public int CursorY => Cursor.Y;
+    public bool CursorVisible => Cursor.Visible;
+    private volatile CursorShape? _shape;
+    public CursorShape? Shape => _shape;
     public event Action<CaptureSource>? CursorMoved;
     public event Action<CaptureSource, CursorShape>? CursorShapeChanged;
     public event Action<CaptureSource, CaptureStatus>? StatusChanged;
@@ -198,6 +201,7 @@ public sealed class CaptureSource : IDisposable
                 var result = _dup!.AcquireNextFrame(100, out var info, out var resource);
                 if (result.Code == DXGI_ERROR_WAIT_TIMEOUT)
                 {
+                    UpdateCursorPosition(null);
                     BlankIfNoImageYet();
                     continue;
                 }
@@ -219,13 +223,16 @@ public sealed class CaptureSource : IDisposable
                 bool newImage = false;
                 try
                 {
+                    // Publish cursor changes before the texture copy can wait on the encoder.
+                    // PointerPosition is valid only on a mouse update. Sample Windows even
+                    // for composited cursors so the trackpad gets a real starting position.
+                    UpdateCursorPosition(info.LastMouseUpdateTime != 0 ? info.PointerPosition.Visible : null);
+                    if (info.PointerShapeBufferSize > 0) ReadPointerShape(info.PointerShapeBufferSize);
                     if (info.LastPresentTime != 0 && resource != null)
                     {
                         using var tex = resource.QueryInterface<ID3D11Texture2D>();
                         newImage = CopyToShared(tex, (long)info.LastPresentTime);
                     }
-                    if (info.LastMouseUpdateTime != 0) UpdateCursorPosition(info.PointerPosition.Visible);
-                    if (info.PointerShapeBufferSize > 0) ReadPointerShape(info.PointerShapeBufferSize);
                 }
                 finally
                 {
@@ -359,6 +366,7 @@ public sealed class CaptureSource : IDisposable
     {
         try { _dup?.Dispose(); } catch { }
         _dup = null;
+        if (_cursor.Update(false, null, Monitor.Width, Monitor.Height)) CursorMoved?.Invoke(this);
     }
 
     private void ReleaseShared()
@@ -461,22 +469,13 @@ public sealed class CaptureSource : IDisposable
         SignalFrame();
     }
 
-    private void UpdateCursorPosition(bool visibleOnThisOutput)
+    private void UpdateCursorPosition(bool? separate)
     {
         var ci = new Native.CURSORINFO { cbSize = Marshal.SizeOf<Native.CURSORINFO>() };
-        int x = CursorX, y = CursorY;
-        bool showing = visibleOnThisOutput;
+        (int X, int Y, bool Showing)? sample = null;
         if (Native.GetCursorInfo(ref ci))
-        {
-            x = ci.ptScreenPos.X - Monitor.X;
-            y = ci.ptScreenPos.Y - Monitor.Y;
-            showing &= (ci.flags & 1) != 0; // CURSOR_SHOWING
-        }
-        if (x == CursorX && y == CursorY && showing == CursorVisible) return;
-        CursorX = x;
-        CursorY = y;
-        CursorVisible = showing;
-        CursorMoved?.Invoke(this);
+            sample = (ci.ptScreenPos.X - Monitor.X, ci.ptScreenPos.Y - Monitor.Y, (ci.flags & 1) != 0);
+        if (_cursor.Update(separate, sample, Monitor.Width, Monitor.Height)) CursorMoved?.Invoke(this);
     }
 
     private byte[] _shapeBuffer = new byte[64 * 64 * 4];
@@ -492,8 +491,8 @@ public sealed class CaptureSource : IDisposable
         }
         var shape = PointerShapes.ToRgba(_shapeBuffer, shapeInfo);
         if (shape == null) return;
-        if (Shape != null && Shape.Id == shape.Id) return;
-        Shape = shape;
+        if (Shape?.Id == shape.Id) return;
+        _shape = shape;
         CursorShapeChanged?.Invoke(this, shape);
     }
 

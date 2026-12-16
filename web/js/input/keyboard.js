@@ -5,6 +5,8 @@ import { isApple, isTouchPrimary, hasKeyboardLock } from '../platform.js';
 import { codeFromEvent, isModifier, macCmdTranslation, macOptionTranslation } from './keymap.js';
 import { sheetOpen, closeSheet, toast } from '../ui/dom.js';
 
+const missingSide = e => !e.location && (!e.code || e.code === 'Unidentified') && e.key !== 'AltGraph';
+
 export class KeyboardInput {
   /**
    * @param {object} ctx { conn, mods (sticky modifiers), sink (textarea), clipboard, onLocalHotkey(key), onKey(code) (a key
@@ -16,6 +18,7 @@ export class KeyboardInput {
     this.hostOs = 'windows';
     this.enabled = false;
     this.down = new Set();          // codes we told the host are down
+    this.domModifiers = new Map();  // browser modifier code before translation -> was the side unknown?
     this.physicalControls = new Set();
     this.deferred = new Map();      // modifier code -> { sent, used } (Mac profile)
     this.swallowUp = new Set();     // keys whose keyup must not be forwarded (translated chords)
@@ -123,6 +126,7 @@ export class KeyboardInput {
     this.lastLocks = null;
     for (const c of [...this.down]) this.send(c, false);
     this.down.clear();
+    this.domModifiers.clear();
     this.physicalControls.clear();
     this.deferred.clear();
     this.swallowUp.clear();
@@ -167,8 +171,13 @@ export class KeyboardInput {
   }
 
   _keydown(e) {
+    if (!this.enabled) return;
+    const code = codeFromEvent(e);
     // A real Ctrl down, wherever focus is (a sheet, a dialog): it's what tells a Ctrl+wheel from a trackpad pinch (mouse.js).
-    if (this.enabled && (e.code === 'ControlLeft' || e.code === 'ControlRight')) this._trackControl(e.code, true);
+    if (isModifier(code)) {
+      if (!this.domModifiers.has(code)) this.domModifiers.set(code, missingSide(e));
+      this._trackControl(code, true);
+    }
     if (!this._ours(e)) return;
     // An option sheet is open: Escape closes it (it isn't meant for the remote computer).
     if (e.key === 'Escape' && sheetOpen()) { e.preventDefault(); e.stopPropagation(); closeSheet(); return; }
@@ -176,9 +185,7 @@ export class KeyboardInput {
     // This device's own input method has the key (Japanese, Chinese, Korean...): no page can take it from it, and what
     // it makes goes to the computer as text (SoftKeyboard's input path). Sending the key as well would type it twice.
     if (e.isComposing || e.keyCode === 229) return;
-    const code = codeFromEvent(e);
     if (!code) return;
-    this._trackControl(code, true);
 
     // Local hotkeys: Ctrl+Alt+Shift+<key> never reach the host.
     if (e.ctrlKey && e.altKey && e.shiftKey && !isModifier(code)) {
@@ -247,8 +254,19 @@ export class KeyboardInput {
 
   _keyup(e) {
     if (!this.enabled) return;
-    const code = codeFromEvent(e);
+    let code = codeFromEvent(e);
     if (!code) return;
+    // A keyboard can omit code and location on just one edge. Match its other edge, never a sticky or native hold.
+    if (isModifier(code) && !this.domModifiers.has(code)) {
+      if (missingSide(e)) {
+        code = e.key + 'Right'; // no matching left key (the default)
+        if (!this.domModifiers.has(code)) return;
+      } else if (code.endsWith('Right')) {
+        const left = code.slice(0, -5) + 'Left';
+        if (this.domModifiers.get(left)) code = left;
+      }
+    }
+    this.domModifiers.delete(code);
     this._trackControl(code, false);
     // Released in our own UI (Ctrl+Alt+Shift+M took focus to the toolbar, say): still let go of what the host has down,
     // as the host knows it (Ctrl went to a Mac as ⌘).

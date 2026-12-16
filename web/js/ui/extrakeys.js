@@ -275,7 +275,12 @@ export class ExtraKeysBar {
   }
 
   show() { this.visible = true; this.el.hidden = false; this.position(); }
-  hide() { this.cancelHold(); this.visible = false; this.el.hidden = true; this.onLayout?.(0); }
+  hide() {
+    this.cancelHold();
+    // A hidden, locked Shift would quietly turn every later swipe into Shift+wheel.
+    this.mods.clear();
+    this.visible = false; this.el.hidden = true; this.onLayout?.(0);
+  }
   toggle() { if (this.visible) this.hide(); else this.show(); }
 
   /**

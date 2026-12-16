@@ -265,3 +265,69 @@ test('a Ctrl held down while focus is in a sheet still counts as a real Ctrl (a 
   f.at(sheet, 'keyup', 'ControlLeft');
   assert.equal(f.kb.physicalControls.size, 0);
 });
+
+function modifier(type, key, location, code = 'Unidentified') {
+  window.dispatchEvent(Object.assign(new Event(type, { cancelable: true }), { key, code, location }));
+}
+
+test('unidentified modifier keys keep their side across keydown and keyup', t => {
+  const f = fixture(t);
+  for (const key of ['Shift', 'Control', 'Alt', 'Meta']) {
+    modifier('keydown', key, 2, key + 'Right');
+    modifier('keyup', key, 2);
+    modifier('keydown', key, 2, '');
+    modifier('keyup', key, 2, key + 'Right');
+    assert.equal(f.take(), `+${key}Right -${key}Right +${key}Right -${key}Right`);
+  }
+  modifier('keydown', 'AltGraph', 0);
+  modifier('keyup', 'AltGraph', 0);
+  assert.equal(f.take(), '+AltRight -AltRight');
+  assert.equal(f.kb.physicalControls.size, 0);
+});
+
+test('an unidentified release without a side matches the physical key, even after translation', t => {
+  const f = fixture(t, 'macos');
+  modifier('keydown', 'Control', 2, 'ControlRight');
+  modifier('keyup', 'Control', 0);
+  assert.equal(f.take(), '+MetaRight -MetaRight');
+  assert.equal(f.kb.physicalControls.size, 0);
+  modifier('keydown', 'Shift', 1);
+  modifier('keydown', 'Shift', 2);
+  modifier('keyup', 'Shift', 1);
+  assert.equal(f.take(), '+ShiftLeft +ShiftRight -ShiftLeft');
+  modifier('keyup', 'Shift', 0, '');
+  assert.equal(f.take(), '-ShiftRight');
+});
+
+test('a keydown with no side is released even if keyup regains its location', t => {
+  const f = fixture(t);
+  modifier('keydown', 'Shift', 0);
+  modifier('keyup', 'Shift', 2, 'ShiftRight');
+  assert.equal(f.take(), '+ShiftLeft -ShiftLeft');
+  modifier('keydown', 'Control', 0);
+  modifier('keyup', 'Control', 2);
+  assert.equal(f.take(), '+ControlLeft -ControlLeft');
+  assert.equal(f.kb.physicalControls.size, 0);
+  modifier('keydown', 'Shift', 1);
+  modifier('keyup', 'Shift', 2);
+  assert.equal(f.take(), '+ShiftLeft', 'a known left key stays held');
+  modifier('keyup', 'Shift', 1);
+  assert.equal(f.take(), '-ShiftLeft');
+});
+
+test('a sideless Shift release does not lift an extra-key hold or native key', t => {
+  const f = fixture(t);
+  const mods = f.kb.ctx.mods;
+  mods.tap('ShiftLeft');
+  mods.pressForClick();
+  modifier('keydown', 'Shift', 2, 'ShiftRight');
+  modifier('keyup', 'Shift', 0);
+  assert.equal(f.take(), '+ShiftLeft +ShiftRight -ShiftRight');
+  mods.releaseAfterClick();
+  assert.equal(f.take(), '-ShiftLeft');
+  f.kb.nativeKey('ShiftLeft', true);
+  modifier('keyup', 'Shift', 0);
+  assert.equal(f.take(), '+ShiftLeft');
+  f.kb.nativeKey('ShiftLeft', false);
+  assert.equal(f.take(), '-ShiftLeft');
+});

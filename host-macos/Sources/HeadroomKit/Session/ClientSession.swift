@@ -42,9 +42,9 @@ public final class ClientSession: WebSocketPeer, VideoSink {
     private weak var transport: WebSocketTransport?
     private let input = InputContext()
     private var pipeline: VideoPipeline?
+    private let cursorLock = NSLock()
     private var cursorSource: CaptureSource?
-    private var sentShapes = Set<UInt32>()
-    private let shapesLock = NSLock()
+    private var sentShapes = CursorShapeCache()
     private var viewOnly = false
     private var audioEnabled = false
     /// Whether this computer's settings let the session have its sound, as the viewer was last told (welcome, permissions).
@@ -484,7 +484,7 @@ public final class ClientSession: WebSocketPeer, VideoSink {
                                         maxWidth: root.int("maxWidth") ?? 0, maxHeight: root.int("maxHeight") ?? 0,
                                         encoderPreference: cfg.video.encoder)
         if let p = pipeline { p.updateSettings(settings) } else { pipeline = VideoPipeline(settings: settings, sink: self, initialEpoch: epochBase) }
-        attachCursor()
+        syncCursorSource()
         if let a = root.boolIfPresent("audio") { setAudio(a) } else if audioEnabled { applyAudioFormat() }
         if rights.clipboard && !clipboardSubscribed {
             clipboardSubscribed = true
@@ -519,22 +519,35 @@ public final class ClientSession: WebSocketPeer, VideoSink {
 
     // ------------------------------------------------------------------------------------------- cursor
 
-    private func attachCursor() {
-        // The pipeline attaches its capture source on its own thread; this runs again from the tick loop.
-        guard let src = pipeline?.currentSource, src !== cursorSource else { return }
-        detachCursor()
-        cursorSource = src
-        src.addCursorListener(self, moved: { [weak self] s in self?.onCursorMoved(s) }, shape: { [weak self] s, shape in self?.onCursorShape(s, shape) })
-        if let shape = src.shape { onCursorShape(src, shape) }
-        onCursorMoved(src)
-    }
-
-    private func detachCursor() {
+    // The session queue takes the initial snapshot while the cursor tracker can already
+    // be reporting changes. Keep the cache updates in the same order as the control queue.
+    private func syncCursorSource() {
+        cursorLock.lock(); defer { cursorLock.unlock() }
+        let src = closed ? nil : pipeline?.currentSource
+        guard src !== cursorSource else { return }
         cursorSource?.removeCursorListener(self)
-        cursorSource = nil
+        cursorSource = src
+        guard let src else { return }
+        src.addCursorListener(self, moved: { [weak self] s in self?.onCursor(s) },
+                              shape: { [weak self] s, shape in self?.onCursor(s, shape: shape) })
+        guard src === pipeline?.currentSource else { return }
+        if let shape = src.shape { transport?.sendBinary(sentShapes.message(for: shape)) }
+        sendCursorPosition(src)
     }
 
-    private func onCursorMoved(_ s: CaptureSource) {
+    private func onCursor(_ s: CaptureSource, shape: CursorShape? = nil) {
+        cursorLock.lock(); defer { cursorLock.unlock() }
+        guard s === cursorSource, s === pipeline?.currentSource else { return }
+        if let shape {
+            guard shape.id == s.shape?.id else { return }
+            transport?.sendBinary(sentShapes.message(for: shape))
+            if watching { sendCursorPosition(s) } // a watch stream shows it at its moment, with the position then
+        } else {
+            sendCursorPosition(s)
+        }
+    }
+
+    private func sendCursorPosition(_ s: CaptureSource) {
         let c = s.cursor
         if watching {
             transport?.sendBinary(Wire.cursorTimed(x: c.x, y: c.y, visible: c.visible, shapeId: s.shape?.id ?? 0, us: Clock.nowUs))
@@ -558,7 +571,9 @@ public final class ClientSession: WebSocketPeer, VideoSink {
         guard changed else { return }
         Log.info("session", "\(id): \(active ? "watch stream (view only: in sync, a little behind live)" : "live stream")")
         if !active, let t = transport, !t.dropUnsentVideo(capturedBeforeUs: nil).isEmpty { pipeline?.requestKeyframe() }
-        if let src = cursorSource { onCursorMoved(src) } // the cursor as this stream sends it
+        cursorLock.lock() // the cursor as this stream sends it
+        if let src = cursorSource, src === pipeline?.currentSource { sendCursorPosition(src) }
+        cursorLock.unlock()
     }
 
     /// A watch stream whose oldest frame not yet started was captured 500 ms ago: the viewer is jumping to live, so the
@@ -573,19 +588,6 @@ public final class ClientSession: WebSocketPeer, VideoSink {
         flowLock.unlock()
         Log.debug("session", "\(id): watch stream behind; dropped \(dropped.count) unsent frames for a keyframe")
         pipeline?.requestKeyframe()
-    }
-
-    private func onCursorShape(_ s: CaptureSource, _ shape: CursorShape) {
-        shapesLock.lock()
-        let cached = !sentShapes.insert(shape.id).inserted
-        shapesLock.unlock()
-        transport?.sendBinary(cached
-            ? Wire.cursorShapeMessage(id: shape.id, w: 0, h: 0, hotX: 0, hotY: 0, rgba: nil)
-            : Wire.cursorShapeMessage(id: shape.id, w: shape.width, h: shape.height, hotX: shape.hotX, hotY: shape.hotY, rgba: shape.rgba))
-        if watching { // a watch stream shows it at its moment, with the position then
-            let c = s.cursor
-            transport?.sendBinary(Wire.cursorTimed(x: c.x, y: c.y, visible: c.visible, shapeId: shape.id, us: Clock.nowUs))
-        }
     }
 
     // ------------------------------------------------------------------------------------------- clipboard / audio
@@ -868,7 +870,7 @@ public final class ClientSession: WebSocketPeer, VideoSink {
             "width": c.width, "height": c.height, "sourceWidth": c.sourceWidth, "sourceHeight": c.sourceHeight,
             "monitor": c.monitorId, "encoder": c.encoderName, "hardware": c.hardware, "fullRange": c.fullRange,
         ])
-        queue.async { [weak self] in self?.attachCursor() }
+        queue.async { [weak self] in self?.syncCursorSource() }
     }
 
     public func onVideoFrame(_ frame: EncodedVideoFrame) {
@@ -1077,7 +1079,7 @@ public final class ClientSession: WebSocketPeer, VideoSink {
             transport.close(code: .goingAway, reason: "timeout")
             return
         }
-        attachCursor()
+        syncCursorSource()
         if waitingStart != nil { followDisplays(now) }
         catchUpWatch()
         adaptBitrate(now)
@@ -1287,7 +1289,7 @@ public final class ClientSession: WebSocketPeer, VideoSink {
         pingTimer?.cancel()
         pingTimer = nil
         InputInjector.shared.releaseAll(input)
-        detachCursor()
+        syncCursorSource()
         if audioEnabled { AudioService.shared.unsubscribe(self) }
         if clipboardSubscribed { ClipboardService.shared.unsubscribe(self) }
         let p = pipeline

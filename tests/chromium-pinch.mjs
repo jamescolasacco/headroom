@@ -56,16 +56,25 @@ const page = `<!doctype html><meta name="viewport" content="width=device-width,i
 <style>body {margin:0} #layer {width:100vw;height:100vh;touch-action:none}</style><div id="layer"></div>
 <script type="module">
 import {MouseInput} from '/js/input/mouse.js';
+import {CursorRenderer} from '/js/cursor.js';
 const layer = document.getElementById('layer');
+const viewport = Object.assign(new EventTarget(), {
+  srcW: innerWidth, srcH: innerHeight, encW: innerWidth, encH: innerHeight, scale: 1,
+  toRemote:(x,y)=>({nx:x/innerWidth,ny:y/innerHeight})
+});
+const overlay = document.createElement('div');
+overlay.id = 'remote-cursor';
+layer.after(overlay);
+window.cursor = new CursorRenderer(layer, overlay, viewport);
 window.packets = [];
 new MouseInput({layer, conn:{sendBinary(buf){window.packets.push(Array.from(new Uint8Array(buf)))}},
-  viewport:{toRemote:(x,y)=>({nx:x/innerWidth,ny:y/innerHeight})}, cursor:{setMode(){}},
+  viewport, cursor: window.cursor,
   inputAllowed:()=>true, pinchTarget:()=>'remote'}).attach();
 window.ready = true;
 </script>`;
 const server = createServer(async (req, res) => {
   if (req.url === '/') return res.end(page);
-  if (!['/js/input/mouse.js', '/js/protocol.js'].includes(req.url)) {
+  if (!['/js/input/mouse.js', '/js/protocol.js', '/js/cursor.js'].includes(req.url)) {
     res.writeHead(404); return res.end();
   }
   res.setHeader('Content-Type', 'text/javascript');
@@ -110,6 +119,20 @@ try {
   });
   const evaluate = async expression => (await call('Runtime.evaluate', { expression, returnByValue: true })).result.value;
   await until(() => evaluate('window.ready'), 'the viewer input layer');
+  assert.deepEqual(await evaluate(`(() => {
+    cursor.setMode('overlay');
+    cursor.setLocalPosition(120, 90);
+    const matrix = new DOMMatrixReadOnly(getComputedStyle(cursor.el).transform);
+    return [cursor.el.hidden, matrix.e, matrix.f];
+  })()`), [false, 120, 90]);
+  await call('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 237, y: 114 });
+  await until(() => evaluate("cursor.mode === 'css'"), 'local mouse control');
+  assert.equal(await evaluate("cursor.el.hidden && getComputedStyle(cursor.layer).cursor === 'default'"), true);
+  assert.equal(await evaluate(`(() => {
+    cursor.setPosition(77, 55, true);
+    cursor.setShape({ id: 2, w: 16, h: 16, hotX: 1, hotY: 2, rgba: new Uint8ClampedArray(1024).fill(255) });
+    return cursor.el.hidden && getComputedStyle(cursor.layer).cursor.includes('data:image/png');
+  })()`), true);
   for (const scaleFactor of [1.6, 0.65]) {
     await evaluate('window.packets.length = 0');
     await call('Input.synthesizePinchGesture', { x: 200, y: 150, scaleFactor, relativeSpeed: 400, gestureSourceType: 'mouse' });

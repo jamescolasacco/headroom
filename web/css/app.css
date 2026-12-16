@@ -602,6 +602,9 @@ button.task-row:not(:disabled):not([aria-disabled="true"]):active { transform: n
 #stage video { object-fit: fill; background: #000; }
 #input-layer { position: absolute; inset: 0; touch-action: none; outline: none; z-index: 2; }
 #remote-cursor { position: absolute; left: 0; top: 0; pointer-events: none; z-index: 3; image-rendering: auto; will-change: transform; }
+#remote-cursor:empty {
+  background: center / contain no-repeat url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 22'%3E%3Cpath d='M1 1v17l4-4 3 7 4-2-3-6h6z' fill='white' stroke='black' stroke-linejoin='round'/%3E%3C/svg%3E");
+}
 #kbd-sink {
   /* Must stay inside the viewport, non-zero, and >=16px font or iOS won't show the keyboard / will zoom. At the
      top of the session: where the keyboard never covers it, so iOS has no reason to scroll the page up to it. */

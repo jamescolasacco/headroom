@@ -24,7 +24,7 @@ export class MouseInput {
     this.pinchTimer = 0;
     this.wheelAccX = 0;
     this.wheelAccY = 0;
-    this.lastMoveSent = 0;
+    this.lastMoveSent = -Infinity;
     this.pendingMove = null;
     this.moveTimer = 0;
     this.relative = false;            // pointer-lock mode
@@ -33,7 +33,7 @@ export class MouseInput {
       move: e => this._move(e), down: e => this._down(e), up: e => this._up(e),
       wheel: e => this._wheel(e), ctx: e => e.preventDefault(), lockChange: () => this._lockChange(),
       lost: e => { if (this.pointerId === e.pointerId) this.releaseAll(); },
-      blur: () => this.releaseAll(),
+      blur: () => { this.releaseAll(); this.unlock(); },
       gestureStart: e => this._gestureStart(e), gestureChange: e => this._gestureChange(e),
       gestureEnd: e => { if (this.gestureScale !== null) { this._gestureChange(e); this.endPinch(); } this.gestureScale = null; },
       aux: e => { if (e.button > 0) e.preventDefault(); },
@@ -80,20 +80,36 @@ export class MouseInput {
     document.removeEventListener('pointerlockchange', this.h.lockChange);
     this.releaseAll();
     this.enabled = false;
+    this.unlock();
   }
 
-  _isMouse(e) { return e.pointerType === 'mouse' || e.pointerType === 'pen' || e.pointerType === ''; }
+  _isMouse(e) {
+    if (e.pointerType === 'pen') return true;
+    return (e.pointerType === 'mouse' || e.pointerType === '') && !e.sourceCapabilities?.firesTouchEvents;
+  }
 
   // ------------------------------------------------------------------ movement
 
+  _absolute(e) {
+    this.pendingMove = this._localPointer(e);
+  }
+
+  _localPointer(e) {
+    const { cursor, viewport } = this.ctx;
+    const p = viewport.toRemote(e.clientX, e.clientY);
+    cursor.setMode('css');
+    cursor.setLocalPosition?.(p.nx * viewport.srcW, p.ny * viewport.srcH);
+    return p;
+  }
+
   _move(e) {
     if (!this._isMouse(e) || !this.ctx.inputAllowed()) return;
+    if (!e.buttons && this.pointerId === null && this.ctx.touchActive?.()) return;
     if (this.pointerId !== null && this.pointerId !== e.pointerId) return;
     if (this.relative) {
       this.relAccX += e.movementX; this.relAccY += e.movementY;
     } else {
-      this.pendingMove = this.ctx.viewport.toRemote(e.clientX, e.clientY);
-      this.ctx.cursor.setMode('css');
+      this._absolute(e);
     }
     // Pointer Events report intermediate presses and releases in a mouse chord as moves.
     if (this.pointerId === e.pointerId && Number.isInteger(e.buttons)) {
@@ -104,9 +120,12 @@ export class MouseInput {
 
   /** Coalesce to ~250 Hz (gaming mice report 1000 Hz) and skip when the socket is backed up. */
   _scheduleMove() {
-    if (this.moveTimer) return;
+    if (!this.pendingMove && !this.relative) return;
     const now = performance.now();
     const wait = this.ctx.conn.buffered > 256 * 1024 ? 16 : Math.max(0, 4 - (now - this.lastMoveSent));
+    // An uncongested 60/120/240 Hz pointer should never wait behind a timer.
+    if (!wait) { this._flushMove(); return; }
+    if (this.moveTimer) return;
     this.moveTimer = setTimeout(() => {
       this.moveTimer = 0;
       if (!this.ctx.inputAllowed()) { this.releaseAll(); return; }
@@ -137,7 +156,15 @@ export class MouseInput {
   // ------------------------------------------------------------------ buttons
 
   _down(e) {
-    if (e.pointerType === 'touch') this.gestureScale = null;
+    if (e.pointerType === 'touch') {
+      // Mouse input is attached first. Drop any delayed absolute packet before
+      // a fingertip clicks, or it could drag that click to the old mouse position.
+      if (!this.ctx.touchActive?.()) {
+        this.releaseAll();
+        this.unlock();
+      }
+      return;
+    }
     if (!this._isMouse(e)) return;
     this.ctx.onUserGesture?.(e);
     this.ctx.sink?.focus({ preventScroll: true });
@@ -145,7 +172,7 @@ export class MouseInput {
     e.preventDefault();
     this.pointerId = e.pointerId;
     try { this.ctx.layer.setPointerCapture(e.pointerId); } catch { }
-    if (!this.relative) this.pendingMove = this.ctx.viewport.toRemote(e.clientX, e.clientY);
+    if (!this.relative) this._absolute(e);
     this._syncButtons(e);
   }
 
@@ -153,7 +180,7 @@ export class MouseInput {
     if (!this._isMouse(e) || this.pointerId !== e.pointerId) return;
     if (e.type === 'pointercancel') { this.releaseAll(); return; }
     e.preventDefault();
-    if (!this.relative) this.pendingMove = this.ctx.viewport.toRemote(e.clientX, e.clientY);
+    if (!this.relative) this._absolute(e);
     this._syncButtons(e);
     if (!this.buttons.size) this.pointerId = null;
   }
@@ -181,6 +208,7 @@ export class MouseInput {
     clearTimeout(this.moveTimer);
     this.moveTimer = 0;
     this.pendingMove = null;
+    this.lastMoveSent = -Infinity;
     this.relAccX = this.relAccY = this.wheelAccX = this.wheelAccY = 0;
     this.gestureScale = this.nativePinch = null;
     this.zoomRemainder = 0;
@@ -195,6 +223,7 @@ export class MouseInput {
 
   _wheel(e) {
     e.preventDefault();
+    if (!this.relative && this.ctx.inputAllowed() && !this.ctx.touchActive?.()) this._localPointer(e);
     // Read deltaMode first: browsers may change the units they return on first access.
     const mode = e.deltaMode;
     if (e.ctrlKey && !this.ctx.keyboard?.physicalControls.size && mode === 0) {
@@ -306,22 +335,49 @@ export class MouseInput {
   async setRelative(on) {
     const l = this.ctx.layer;
     if (on) {
+      if (!this.enabled || !this.ctx.inputAllowed()) return false;
+      if (this.relative) return true;
+      const request = this.lockRequest = {};
+      const current = () => this.lockRequest === request && this.enabled && this.ctx.inputAllowed();
       try {
         // unadjustedMovement = raw deltas (no OS acceleration) where supported.
         await l.requestPointerLock({ unadjustedMovement: true });
       } catch {
-        try { await l.requestPointerLock(); } catch (e) { console.warn('pointer lock failed', e); return false; }
+        if (!current()) return false;
+        try { await l.requestPointerLock(); } catch (e) {
+          if (current()) this.lockRequest = null;
+          console.warn('pointer lock failed', e);
+          return false;
+        }
+      }
+      if (!current()) {
+        if (!this.lockRequest || this.lockRequest === request) this.unlock();
+        return false;
       }
       return true;
     }
-    if (document.pointerLockElement) document.exitPointerLock();
+    this.unlock();
     return true;
   }
 
-  _lockChange() {
+  unlock() {
+    this.lockRequest = null;
+    if (document.pointerLockElement === this.ctx.layer) document.exitPointerLock();
+    if (!this.relative) return;
     this.releaseAll();
-    this.relative = document.pointerLockElement === this.ctx.layer;
-    this.ctx.cursor.setMode(this.relative ? 'overlay' : 'css');
+    this.relative = false;
+    this.ctx.cursor.setMode(this.ctx.inputAllowed() ? 'css' : 'watch');
+    this.ctx.onRelativeChange?.(false);
+  }
+
+  _lockChange() {
+    const locked = document.pointerLockElement === this.ctx.layer;
+    if (locked && (!this.lockRequest || !this.ctx.inputAllowed())) { this.unlock(); return; }
+    if (locked === this.relative) return;
+    if (!locked) this.lockRequest = null;
+    this.releaseAll();
+    this.relative = locked;
+    this.ctx.cursor.setMode(locked ? 'locked' : 'css');
     this.ctx.onRelativeChange?.(this.relative);
   }
 }

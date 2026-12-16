@@ -34,7 +34,7 @@ const KEY_TO_CODE = {
   ContextMenu: 'ContextMenu', Escape: 'Escape', Enter: 'Enter', Tab: 'Tab', Backspace: 'Backspace',
   ArrowLeft: 'ArrowLeft', ArrowRight: 'ArrowRight', ArrowUp: 'ArrowUp', ArrowDown: 'ArrowDown',
   Home: 'Home', End: 'End', PageUp: 'PageUp', PageDown: 'PageDown', CapsLock: 'CapsLock',
-  Shift: 'ShiftLeft', Control: 'ControlLeft', Alt: 'AltLeft', Meta: 'MetaLeft', AltGraph: 'AltRight',
+  AltGraph: 'AltRight',
   F1: 'F1', F2: 'F2', F3: 'F3', F4: 'F4', F5: 'F5', F6: 'F6', F7: 'F7', F8: 'F8', F9: 'F9', F10: 'F10', F11: 'F11', F12: 'F12',
 };
 
@@ -42,6 +42,7 @@ export function codeFromEvent(e) {
   let code = e.code;
   if (!code || code === 'Unidentified') {
     if (e.key === 'Enter' && e.location === 3) return 'NumpadEnter';
+    if (/^(Shift|Control|Alt|Meta)$/.test(e.key)) return e.key + (e.location === 2 ? 'Right' : 'Left');
     code = KEY_TO_CODE[e.key] || (e.key && e.key.length === 1 ? charToCode(e.key)?.code : null) || null;
   }
   return code;
