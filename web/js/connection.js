@@ -404,14 +404,18 @@ export class Connection extends EventTarget {
       return;
     }
     if (!counted) this.bytesIn += data.byteLength;
+    if (!data.byteLength) return;
     const view = new DataView(data);
     switch (view.getUint8(0)) {
       case H2C.VIDEO: this._onVideoFragment(data, view); break;
       case H2C.CURSOR_POS:
+        if (data.byteLength < 12) break;
         this.emit('cursor-pos', { visible: (view.getUint8(1) & 1) !== 0, x: view.getInt32(4, true), y: view.getInt32(8, true) });
         break;
       case H2C.CURSOR_SHAPE: {
+        if (data.byteLength < 16) break;
         const id = view.getUint32(4, true), w = view.getUint16(8, true), h = view.getUint16(10, true);
+        if (!!w !== !!h || w > 512 || h > 512 || data.byteLength !== 16 + w * h * 4) break;
         this.emit('cursor-shape', {
           id, w, h, hotX: view.getUint16(12, true), hotY: view.getUint16(14, true),
           rgba: w > 0 ? new Uint8ClampedArray(data, 16, w * h * 4) : null,

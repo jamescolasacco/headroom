@@ -20,6 +20,7 @@
 // A tap presses at the pointer. A nearby second contact can continue the same press through a drag.
 // Releasing in between can collapse a text selection. A second press on a title bar can maximize it.
 import * as P from '../protocol.js';
+import { isModifier } from './keymap.js';
 
 const SLOP = 9;              // px before a touch counts as movement
 const SCROLL_SLOP = 6;       // parallel travel of two contacts is less ambiguous than one finger moving
@@ -58,26 +59,39 @@ export class TouchInput {
     this.held = null;                // a tap's press waiting for a drag: { tx, ty, timer }
     this.cursor = { nx: 0.5, ny: 0.5 };
     this.sentCursor = null;          // the pointer position the computer last got from here
-    this.cursorLocalAt = 0;
+    this.cursorLocalAt = -Infinity;
     this.buttonDown = false;         // the left button
     this.rightDown = false;
     this.inertia = 0;
     this.h = {
       down: e => this._down(e), move: e => this._move(e), up: e => this._up(e), cancel: e => this._cancel(e),
       otherInput: e => {
-        if (!this.held || this.touches.size) return;
+        if (!this.held && !this.inertia && !this.g) return;
         if (e.pointerType === 'touch' && (e.type !== 'pointerdown' || e.target === this.ctx.layer)) return;
+        if (e.pointerType === 'mouse' && e.sourceCapabilities?.firesTouchEvents) return;
+        // A fling must not follow the pointer to another target or acquire Shift/Ctrl mid-flight.
+        this.stopScrolling();
+        if (!this.held || this.touches.size) return;
         this._letGo();
         this.lastTap = null;
       },
       touchstart: e => { if (e.target === this.ctx.layer) e.preventDefault(); },
+      touchend: e => {
+        // A browser can lose pointerup and capture together. Give the regular pointer
+        // events the first chance to finish, then release any stranded button or key.
+        if (e.touches.length || !this.touches.size) return;
+        const g = this.g;
+        clearTimeout(this.releaseTimer);
+        this.releaseTimer = setTimeout(() => {
+          if (g === this.g && this.touches.size) this.releaseAll();
+        }, 0);
+      },
     };
   }
 
   setMode(mode) {
     if (this.mode !== mode) this.releaseAll();
     this.mode = mode;
-    this.ctx.cursor.setMode('overlay');
   }
 
   attach() {
@@ -94,6 +108,8 @@ export class TouchInput {
     l.addEventListener('lostpointercapture', this.h.cancel);
     // Kills iOS double-tap zoom, the magnifier loupe and synthetic mouse events on the canvas.
     l.addEventListener('touchstart', this.h.touchstart, { passive: false });
+    l.addEventListener('touchend', this.h.touchend, { passive: true });
+    l.addEventListener('touchcancel', this.h.touchend, { passive: true });
   }
 
   detach() {
@@ -101,7 +117,7 @@ export class TouchInput {
     // A physical pointer, key, or toolbar action should see a completed tap before it takes over.
     const root = l.ownerDocument?.defaultView ?? l.ownerDocument ?? l;
     for (const type of ['pointerdown', 'pointermove', 'wheel', 'keydown', 'beforeinput']) {
-      root.removeEventListener(type, this.h.otherInput, true);
+      root.removeEventListener(type, this.h.otherInput, { capture: true });
     }
     l.removeEventListener('pointerdown', this.h.down);
     l.removeEventListener('pointermove', this.h.move);
@@ -109,6 +125,8 @@ export class TouchInput {
     l.removeEventListener('pointercancel', this.h.cancel);
     l.removeEventListener('lostpointercapture', this.h.cancel);
     l.removeEventListener('touchstart', this.h.touchstart);
+    l.removeEventListener('touchend', this.h.touchend);
+    l.removeEventListener('touchcancel', this.h.touchend);
     this.releaseAll();
   }
 
@@ -122,6 +140,7 @@ export class TouchInput {
    * position arrive a round trip late, so drawing them now would pull the pointer back: it jitters.
    */
   drivingCursor() {
+    if (!this.ctx.inputAllowed()) return false;
     return this.buttonDown || this.rightDown || (this.g && this.g.kind !== 'pinch' && this.g.kind !== 'scroll' && this.g.kind !== 'pan3')
       || performance.now() - this.cursorLocalAt < 700;
   }
@@ -140,11 +159,14 @@ export class TouchInput {
   }
 
   _moveTo(nx, ny) {
+    if (!this.ctx.inputAllowed()) return;
     this.cursor = { nx: Math.min(1, Math.max(0, nx)), ny: Math.min(1, Math.max(0, ny)) };
     this.cursorLocalAt = performance.now();
     this._sendCursor();
-    const v = this.ctx.viewport;
-    this.ctx.cursor.setPosition(this.cursor.nx * v.srcW, this.cursor.ny * v.srcH, this.ctx.cursor.visible);
+    const { cursor, viewport: v } = this.ctx;
+    const x = this.cursor.nx * v.srcW, y = this.cursor.ny * v.srcH;
+    if (cursor.setLocalPosition) cursor.setLocalPosition(x, y);
+    else cursor.setPosition(x, y, cursor.visible);
     if (this.mode === 'trackpad') v.follow(this.cursor.nx, this.cursor.ny, 56);
   }
 
@@ -240,6 +262,17 @@ export class TouchInput {
     this.inertia = 0;
   }
 
+  /** Another input source is taking over. A finger still down mustn't restart the scroll on lift. */
+  stopScrolling() {
+    this._stopInertia();
+    const g = this.g;
+    // Both fingers may have moved, with the frame that classifies the swipe still pending.
+    if (g?.kind !== 'scroll' && g?.kind !== 'multi-pending') return;
+    if (g.multiFrame) cancelAnimationFrame(g.multiFrame);
+    g.multiFrame = 0;
+    this._endScroll(g, true);
+  }
+
   // ------------------------------------------------------------------ pointer events
 
   _down(e) {
@@ -247,7 +280,8 @@ export class TouchInput {
     e.preventDefault();
     this.ctx.onUserGesture?.(e);
     // Fingers again after a mouse or an iPad's trackpad (which show the pointer as this device's own): draw it here.
-    this.ctx.cursor.setMode('overlay');
+    if (this.ctx.inputAllowed()) this.ctx.cursor.setMode('overlay');
+    if (this.touches.has(e.pointerId) || (e.isPrimary && this.touches.size)) this.releaseAll();
     this._stopInertia();
     try { this.ctx.layer.setPointerCapture(e.pointerId); } catch { }
     const now = performance.now();
@@ -380,6 +414,8 @@ export class TouchInput {
         if (g.holding) {
           this.held = null; // the drag owns the existing press until lift or cancellation
           g.kind = 'holddrag';
+        } else if (!this.ctx.inputAllowed()) {
+          g.kind = v.zoomed ? 'pan' : 'move';
         } else if (!g.holdFired && this.mode === 'trackpad') {
           g.kind = 'move';
         } else if (!g.holdFired && v.zoomed) {
@@ -447,6 +483,8 @@ export class TouchInput {
       else return;
       g.pinchSpread = g.spread0; g.pinchX = g.cx; g.pinchY = g.cy; // what the picture shows so far
       if (g.kind === 'scroll') {
+        // Never replay a view-only swipe as wheel events after control is granted.
+        if (!this.ctx.inputAllowed()) { g.kind = 'multi-done'; g.moved = true; return; }
         if (this.mode === 'touch') {
           const r = v.toRemote(g.cx, g.cy);
           this._moveTo(r.nx, r.ny);
@@ -456,8 +494,9 @@ export class TouchInput {
         g.sentStep = false;
         this.lastTap = this.lastTap2 = null;
         g.stepped = this.ctx.steppedScroll?.() ?? false;
-        g.modified = this.ctx.inputAllowed() && !!this.ctx.mods?.hasActive();
-        if (this.ctx.inputAllowed()) this.ctx.keyboard?.prepareClick();
+        g.modified = !!this.ctx.mods?.hasActive();
+        this.ctx.keyboard?.prepareClick();
+        g.physicalModifier = this._modifierDown();
         if (g.modified) this.ctx.mods.pressForClick();
       }
       if (g.kind === 'rightdrag') {
@@ -493,6 +532,20 @@ export class TouchInput {
   }
 
   _scroll(dx, dy, g) {
+    if (g?.axis) {
+      // The first few pixels can go sideways while the fingers settle. Ignore small
+      // drift, but let a sustained turn change the axis, including its momentum.
+      const horizontal = g.axis === 'x';
+      const along = horizontal ? dx : dy, cross = horizontal ? dy : dx;
+      g.cross = Math.abs(cross) > 2.5 * Math.abs(along) ? (g.cross || 0) + cross : 0;
+      if (Math.abs(g.cross) >= 2 * SCROLL_SLOP) {
+        if (horizontal) dy = g.cross; else dx = g.cross;
+        g.axis = horizontal ? 'y' : 'x';
+        g.samples = [];
+        g.vx = g.vy = g.cross = this.scrollAccX = this.scrollAccY = 0;
+        g.sentStep = false;
+      }
+    }
     if (g?.axis === 'x') dy = 0;
     if (g?.axis === 'y') dx = 0;
     const natural = this.ctx.prefs().naturalScroll !== false;
@@ -546,11 +599,7 @@ export class TouchInput {
     }
     this.touches.delete(e.pointerId);
     if (g?.kind === 'pan3' && this.touches.size < 3) g.kind = 'multi-done';
-    if (g?.kind === 'scroll' && this.touches.size < 2) {
-      this._endScroll(g);
-      g.kind = 'multi-done';
-      g.moved = true;
-    }
+    if (g?.kind === 'scroll' && this.touches.size < 2) this._endScroll(g);
     if (g?.kind === 'pinch' && this.touches.size < 2) this.ctx.endPinch();
     if (!g) return;
     if (this.touches.size > 0) {
@@ -646,14 +695,22 @@ export class TouchInput {
     }
   }
 
-  _endScroll(g) {
+  _modifierDown() {
+    for (const code of this.ctx.keyboard?.down || []) if (isModifier(code)) return true;
+    return false;
+  }
+
+  _endScroll(g, cancel = false) {
+    g.kind = 'multi-done';
+    g.moved = true;
     if (g.modified) {
       this.ctx.mods.releaseAfterClick();
       g.modified = false;
       return;
     }
+    if (cancel || g.stepped || g.physicalModifier || this._modifierDown() || !this.ctx.inputAllowed()) return;
     const fresh = g.samples?.length && performance.now() - g.samples[g.samples.length - 1].t < 60;
-    if (fresh && !g.stepped) this._startInertia(g);
+    if (fresh) this._startInertia(g);
   }
 
   _startInertia(g) {
@@ -662,6 +719,7 @@ export class TouchInput {
     if (Math.hypot(vx, vy) < 0.15) return;
     let last = performance.now();
     const step = () => {
+      if (!this.ctx.inputAllowed() || this._modifierDown()) { this.inertia = 0; return; }
       const now = performance.now();
       const dt = Math.min(48, now - last);
       last = now;
@@ -675,11 +733,12 @@ export class TouchInput {
   }
 
   _cancel(e) {
-    if (e.pointerType !== 'touch') return;
     if (this.touches.has(e.pointerId)) this.releaseAll();
   }
 
   releaseAll() {
+    clearTimeout(this.releaseTimer);
+    this.cursorLocalAt = -Infinity;
     if (this.g?.modified) this.ctx.mods.releaseAfterClick();
     if (this.g?.kind === 'pinch') this.ctx.endPinch(true);
     if (this.g) {

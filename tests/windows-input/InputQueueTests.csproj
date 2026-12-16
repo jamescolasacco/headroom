@@ -10,5 +10,7 @@
     <ProjectReference Include="../../host-windows/Headroom.Host/Headroom.Host.csproj" />
     <Compile Include="../../host-windows/Headroom.Host/Input/TouchPinch.cs" Link="TouchPinch.cs" />
     <Compile Include="../../host-windows/Headroom.Host/Input/InputQueue.cs" Link="InputQueue.cs" />
+    <Compile Include="../../host-windows/Headroom.Host/Capture/DesktopCursor.cs" Link="DesktopCursor.cs" />
+    <Compile Include="../../host-windows/Headroom.Host/Session/CursorShapeCache.cs" Link="CursorShapeCache.cs" />
   </ItemGroup>
 </Project>

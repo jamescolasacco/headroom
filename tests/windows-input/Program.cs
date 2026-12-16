@@ -1,4 +1,48 @@
+using Headroom.Host.Capture;
 using Headroom.Host.Input;
+using Headroom.Host.Session;
+
+var shapes = new CursorShapeCache();
+void ExpectShape(uint id, bool full)
+{
+    var shape = new CursorShape { Id = id, Width = 1, Height = 1, HotX = 0, HotY = 0, Rgba = [(byte)id, 2, 3, 255] };
+    var message = shapes.Message(shape);
+    var wanted = full ? Wire.CursorShapeMessage(id, 1, 1, 0, 0, shape.Rgba) : Wire.CursorShapeMessage(id, 0, 0, 0, 0, null);
+    if (!message.SequenceEqual(wanted)) throw new Exception($"Cursor shape {id} expected full={full}");
+}
+for (uint id = 0; id < 64; id++) ExpectShape(id, true);
+ExpectShape(0, false); // An ID-only reference must not promote the oldest shape.
+ExpectShape(64, true);
+ExpectShape(1, false);
+ExpectShape(0, true); // The viewer evicted 0, and now evicts 1.
+ExpectShape(1, true);
+ExpectShape(0, false);
+Console.WriteLine("Windows cursor shape cache passed");
+
+var pointer = new DesktopCursor();
+void ExpectCursor(bool? separate, (int X, int Y, bool Showing)? sample, (int X, int Y, bool Visible) wanted)
+{
+    var before = pointer.Position;
+    bool changed = pointer.Update(separate, sample, 800, 600);
+    if (pointer.Position != wanted || changed != (before != wanted))
+        throw new Exception($"Cursor went from {before} to {pointer.Position}, changed={changed}, expected {wanted}");
+}
+ExpectCursor(null, null, (-1, -1, false)); // Don't seed the trackpad at the top left.
+ExpectCursor(null, (5, 6, true), (5, 6, false)); // No DXGI confirmation yet.
+ExpectCursor(true, (5, 6, true), (5, 6, true));
+ExpectCursor(null, (7, 8, true), (7, 8, true)); // Move on a frame with no DXGI mouse update.
+ExpectCursor(null, null, (7, 8, true)); // A failed sample should not flicker.
+ExpectCursor(null, (7, 8, false), (7, 8, false));
+ExpectCursor(null, (7, 8, true), (7, 8, true));
+ExpectCursor(null, (-1, 10, true), (-1, -1, false));
+ExpectCursor(null, (800, 10, true), (-1, -1, false));
+ExpectCursor(null, (799, 599, true), (799, 599, true));
+ExpectCursor(false, null, (799, 599, false)); // Duplication reset or composited cursor.
+ExpectCursor(null, (8, 9, true), (8, 9, false));
+ExpectCursor(true, null, (8, 9, false)); // Wait for valid coordinates before showing.
+ExpectCursor(null, (8, 9, true), (8, 9, true));
+Console.WriteLine("Windows cursor visibility and sampling passed");
+if (args.Contains("--cursor-only")) return;
 
 var queue = new InputQueue(8);
 var actual = new List<string>();

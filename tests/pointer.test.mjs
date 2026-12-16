@@ -54,6 +54,98 @@ function fixture(t) {
   return { mouse, touch, ctx, state, packets, local, fire, frame };
 }
 
+test('mouse feedback is immediate, with one trailing sample per burst and position before press', t => {
+  const { ctx, fire, packets } = fixture(t);
+  let now = 0;
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  t.mock.method(performance, 'now', () => now);
+  const modes = [], positions = [];
+  ctx.cursor.setMode = m => modes.push(m);
+  ctx.cursor.setLocalPosition = (...p) => positions.push(p);
+  for (const clientX of [10, 20, 30]) fire('pointermove', { clientX });
+  assert.deepEqual(positions, [[10, 320], [20, 320], [30, 320]]);
+  assert.deepEqual(packets, [['at', 10, 320]]);
+  now = 4; t.mock.timers.tick(4);
+  assert.deepEqual(packets.at(-1), ['at', 30, 320]);
+  fire('pointermove', { clientX: 40 });
+  fire('pointerdown', { buttons: 1, clientX: 55 });
+  now = 10; t.mock.timers.tick(6);
+  assert.deepEqual(packets.slice(2), [['at', 55, 320], ['button', 0, 1]]);
+  fire('pointerup');
+  fire('wheel', { deltaY: 100 });
+  assert.deepEqual(modes, Array(7).fill('css'));
+});
+
+test('leaving pointer lock drops pending deltas and releases a held button on blur', async t => {
+  const { mouse, ctx, fire, packets } = fixture(t);
+  const modes = [];
+  ctx.cursor.setMode = m => modes.push(m);
+  ctx.layer.requestPointerLock = () => {
+    document.pointerLockElement = ctx.layer;
+    document.dispatchEvent(new Event('pointerlockchange'));
+  };
+  document.exitPointerLock = () => { document.pointerLockElement = null; };
+  assert.equal(await mouse.setRelative(true), true);
+  fire('pointerdown', { buttons: 1 });
+  ctx.conn.buffered = 300000;
+  fire('pointermove', { buttons: 1, movementX: 42 });
+  window.dispatchEvent(new Event('blur'));
+  assert.equal(mouse.relative, false);
+  assert.equal(mouse.relAccX, 0);
+  assert.equal(document.pointerLockElement, null);
+  assert.deepEqual(packets, [['button', 0, 1], ['button', 0, 0]]);
+  assert.deepEqual(modes, ['locked', 'css']);
+});
+
+test('a delayed lock cannot recapture the mouse after losing focus or control', async t => {
+  const { mouse, ctx, state } = fixture(t);
+  let grant;
+  ctx.layer.requestPointerLock = () => new Promise(resolve => { grant = resolve; });
+  document.exitPointerLock = () => { document.pointerLockElement = null; };
+  const attempt = mouse.setRelative(true);
+  window.dispatchEvent(new Event('blur'));
+  document.pointerLockElement = ctx.layer;
+  grant();
+  assert.equal(await attempt, false);
+  assert.equal(document.pointerLockElement, null);
+  state.allowed = false;
+  assert.equal(await mouse.setRelative(true), false);
+});
+
+test('switching to touch discards a queued mouse move before a tap and exits pointer lock', t => {
+  const { mouse, ctx, touch, fire, packets } = fixture(t);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  touch.setMode('touch');
+  ctx.conn.buffered = 300000;
+  fire('pointermove', { clientX: 900 });
+  ctx.conn.buffered = 0;
+  const finger = { pointerType: 'touch', pointerId: 2, clientX: 200 };
+  fire('pointerdown', finger);
+  fire('pointerup', finger);
+  t.mock.timers.tick(30);
+  assert.deepEqual(packets.slice(0, 2), [['at', 200, 320], ['button', 0, 1]]);
+  assert.equal(packets.some(p => p[0] === 'at' && p[1] === 900), false);
+  document.pointerLockElement = ctx.layer;
+  document.exitPointerLock = () => { document.pointerLockElement = null; };
+  mouse.relative = true;
+  fire('pointerdown', finger);
+  assert.equal(document.pointerLockElement, null);
+  assert.equal(mouse.relative, false);
+});
+
+test('pen hover and touch-generated mouse events cannot take over a finger gesture', t => {
+  const { ctx, fire, packets } = fixture(t);
+  const modes = [];
+  ctx.cursor.setMode = mode => modes.push(mode);
+  fire('pointerdown', { pointerType: 'touch', pointerId: 2 });
+  fire('pointermove', { pointerType: 'pen', clientX: 900 });
+  fire('pointermove', { sourceCapabilities: { firesTouchEvents: true }, clientX: 950 });
+  fire('pointercancel', { pointerType: 'touch', pointerId: 2 });
+  fire('pointermove', { sourceCapabilities: { firesTouchEvents: true }, clientX: 950 });
+  assert.deepEqual(modes, ['overlay']);
+  assert.deepEqual(packets, []);
+});
+
 const ctrl = down => ['key', 'ControlLeft', down];
 const zoom = (sign = 1) => ['wheel', 0, 120 * sign];
 

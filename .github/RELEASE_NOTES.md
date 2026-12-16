@@ -1,5 +1,13 @@
 Remote desktop for your own computers, and quick help with a code: **Headroom Server** on the computer you want to reach; **Headroom Viewer**, any browser, or an iPhone/iPad on the device you use.
 
+## New in 0.4.16
+
+- **A more responsive pointer.** Mouse movement goes straight to the computer when the connection is clear. The viewer keeps a local pointer moving under your finger even if Windows hasn't sent a cursor image yet. Late updates no longer undo a newer gesture.
+- **More predictable two-finger scrolling.** A mostly vertical swipe stays vertical. You can still change direction deliberately. Starting to type or changing input stops momentum, and hiding the keys bar clears locked modifiers such as Shift.
+- **Switching devices.** Moving from a mouse to touch cancels pointer capture and pending mouse movement. Losing focus releases held buttons and keys. In view-only sessions, you can follow the other person's cursor independently of your own.
+
+Update both Headroom Server and Headroom Viewer for the full set of fixes. Browser users get the viewer changes when their Headroom site is updated and reloaded.
+
 ## New in 0.4.15
 
 - **Drag windows and selected text from your phone.** Point at a title bar or an existing selection, tap once, then touch again and drag. Lift to drop. The left button stays down at the original grab point, including when you pause before moving.

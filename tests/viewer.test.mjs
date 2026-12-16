@@ -19,6 +19,48 @@ class Socket {
 
 globalThis.WebSocket = Socket;
 
+test('delayed pointer reports cannot rewind newer touch motion, and a settled warp updates both views', t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const s = Object.create(Session.prototype);
+  let driving = true;
+  const positions = [], touch = [];
+  s.permissions = { input: true };
+  s.viewport = { srcW: 1000, srcH: 500 };
+  s.cursor = { mode: 'overlay', revision: 1, setVisible() {}, setPosition: (...p) => positions.push(p) };
+  s.touch = { drivingCursor: () => driving, remoteCursor: (...p) => touch.push(p) };
+  s._cursorPosition({ x: 10, y: 30, visible: true });
+  s.cursor.revision++;
+  driving = false;
+  t.mock.timers.tick(900);
+  assert.deepEqual(positions, []);
+  assert.deepEqual(touch, []);
+  driving = true;
+  s._cursorPosition({ x: 40, y: 50, visible: true });
+  s._cursorPosition({ x: 500, y: 125, visible: true });
+  t.mock.timers.tick(800);
+  assert.deepEqual(positions, []);
+  driving = false;
+  t.mock.timers.tick(201);
+  s._cursorPosition({ x: -100, y: 250, visible: false });
+  assert.deepEqual(positions, [[500, 125, true]]);
+  assert.deepEqual(touch, [[0.5, 0.25]]);
+});
+
+test('incomplete cursor packets are ignored and valid shapes and references still arrive', () => {
+  const received = [];
+  const conn = Object.assign(Object.create(Connection.prototype), { bytesIn: 0, emit: (...args) => received.push(args) });
+  const shape = new Uint8Array(20);
+  shape[0] = 5; shape[4] = 42; shape[8] = shape[10] = 1;
+  conn._onMessage(new ArrayBuffer(0));
+  conn._onMessage(Uint8Array.of(2, 1).buffer);
+  for (let n = 1; n <= 20; n++) conn._onMessage(shape.slice(0, n).buffer);
+  shape[8] = shape[10] = 0;
+  conn._onMessage(shape.slice(0, 16).buffer);
+  assert.deepEqual(received.map(([name, m]) => [name, m.id, m.rgba?.length ?? 0]), [
+    ['cursor-shape', 42, 4], ['cursor-shape', 42, 0],
+  ]);
+});
+
 test('a fresh viewer can recover video immediately and throttles repeated keyframe requests', t => {
   const s = new Session({ id: 'test' }, {});
   t.after(() => { s.life.abort(); s.audio.close(); });

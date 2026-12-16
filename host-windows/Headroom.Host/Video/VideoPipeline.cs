@@ -113,7 +113,7 @@ public sealed class VideoPipeline : IDisposable
     private PipelineSettings? _pendingSettings;
     private readonly object _settingsGate = new();
 
-    private CaptureSource? _source;
+    private volatile CaptureSource? _source;
     private AutoResetEvent? _signal;
     private VideoConverter? _converter;
     private MfH264Encoder? _encoder;
@@ -358,10 +358,11 @@ public sealed class VideoPipeline : IDisposable
 
     private void DetachSource()
     {
-        if (_source == null) return;
-        if (_signal != null) _source.Unsubscribe(_signal);
-        CaptureHub.Release(_source);
+        var source = _source;
+        if (source == null) return;
         _source = null;
+        if (_signal != null) source.Unsubscribe(_signal);
+        CaptureHub.Release(source);
         _signal = null;
     }
 

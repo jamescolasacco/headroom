@@ -130,7 +130,12 @@ export class Session {
         if (target === 'auto') return source === 'touch' || this.macHost ? 'viewer' : 'remote';
         return target;
       },
-      onRelativeChange: rel => { this.relative = rel; this.toolbar?.refresh(); if (rel) toast('Mouse captured — press Esc to release'); },
+      onRelativeChange: rel => {
+        this.relative = rel;
+        if (this.disposed) return;
+        this.toolbar?.refresh();
+        if (rel) toast('Mouse captured — press Esc to release');
+      },
       onPress: () => this.typing.reset(), // a click puts the cursor somewhere else
     });
 
@@ -174,7 +179,7 @@ export class Session {
       screenScale: () => this.monitors.find(m => m.id === this.monitorId)?.scale || 1,
     });
     this.touch.setMode(this.inputMode);
-    if (!isTouchPrimary) this.cursor.setMode('css');
+    this.cursor.setMode(isTouchPrimary ? 'overlay' : 'css');
 
     this.toolbar = new Toolbar(this);
     this.stats = new StatsOverlay($('stats'), this);
@@ -202,8 +207,14 @@ export class Session {
     // Headroom Viewer for Windows: its keyboard hook captures Win/Alt+Tab/PrtScn while a session is up. (The Mac
     // viewer switches the system shortcuts off instead, so ⌘Tab and friends arrive as ordinary key events.)
     this._offNative = onNative(m => {
-      if (m?.type === 'nativeKey') this.keyboard.nativeKey(m.code, m.down);
-      if (m?.type === 'magnify') this.mouse.nativeMagnify(m);
+      if (m?.type === 'nativeKey') {
+        if (m.down) this.touch.stopScrolling();
+        this.keyboard.nativeKey(m.code, m.down);
+      }
+      if (m?.type === 'magnify') {
+        this.touch.stopScrolling();
+        this.mouse.nativeMagnify(m);
+      }
     });
     postNative({ cmd: 'session', active: true, host: this.host.name });
     this.conn.connect();
@@ -304,6 +315,35 @@ export class Session {
 
   // ------------------------------------------------------------------ connection
 
+  _cursorPosition(p) {
+    clearTimeout(this._lateCursorTimer);
+    const cursor = this.cursor;
+    const apply = () => {
+      const v = this.viewport;
+      // A pointer on another monitor must not become the next trackpad starting point.
+      if (!p.visible && (p.x < 0 || p.y < 0 || (v.srcW && p.x >= v.srcW) || (v.srcH && p.y >= v.srcH))) {
+        cursor.setVisible(false);
+        return;
+      }
+      cursor.setPosition(p.x, p.y, p.visible);
+      if (v.srcW && v.srcH) this.touch.remoteCursor(p.x / v.srcW, p.y / v.srcH);
+    };
+    if (cursor.mode !== 'overlay' || !this.permissions.input || !this.touch.drivingCursor()) {
+      apply();
+      return;
+    }
+    // A report can settle a gesture (e.g. an application moved the pointer), but
+    // it must never undo newer local motion, a mode switch or a different session.
+    cursor.setVisible(p.visible);
+    const revision = cursor.revision;
+    const settle = () => {
+      if (this.disposed || revision !== cursor.revision) return;
+      if (this.touch.drivingCursor()) { this._lateCursorTimer = setTimeout(settle, 200); return; }
+      apply();
+    };
+    this._lateCursorTimer = setTimeout(settle, 800);
+  }
+
   _wireConnection() {
     const c = this.conn;
     c.addEventListener('welcome', e => {
@@ -314,6 +354,9 @@ export class Session {
       // Back after a reconnect: what changed meanwhile (control turned off while it was away) applies as it would live.
       if (this._welcomed && w.permissions) this._applyPermissions(w.permissions);
       else this.permissions = w.permissions || this.permissions;
+      clearTimeout(this._lateCursorTimer);
+      this.cursor?.reset();
+      this.cursor?.setMode(this.permissions.input ? (isTouchPrimary ? 'overlay' : 'css') : 'watch');
       this.touchPinch = w.touchPinch === true;
       this.elevated = w.elevated;
       this.hostInfo = w.host;
@@ -337,7 +380,7 @@ export class Session {
       // Another display: where the pointer was, and the last taps, were on the one before (touch.js sends the
       // pointer's place again before its next click).
       const otherDisplay = this.videoConfig && cfg.monitor !== this.videoConfig.monitor;
-      if (otherDisplay) this.touch.releaseAll();
+      if (otherDisplay) this._releaseInput();
       this.videoConfig = cfg;
       this.presenter.configure(cfg);
       if (otherDisplay) this.viewport.zoom = 1; // another display starts unzoomed, even one the same size as the last
@@ -353,26 +396,7 @@ export class Session {
       this.presenter.frame(f);
     });
     c.addEventListener('cursor-shape', e => this.cursor.setShape(e.detail));
-    c.addEventListener('cursor-pos', e => {
-      const p = e.detail;
-      // While a finger here moves the pointer, the computer's reports lag a round trip behind: drawing them
-      // would tug the pointer back and forth. Show its shape and visibility only, until the finger is done.
-      clearTimeout(this._lateCursorTimer);
-      if (this.touch.drivingCursor()) {
-        this.cursor.setVisible(p.visible);
-        // Its last word still counts once the finger is done (an app may have moved the pointer meanwhile).
-        const settle = () => {
-          if (this.disposed) return;
-          if (this.touch.drivingCursor()) { this._lateCursorTimer = setTimeout(settle, 300); return; }
-          this.cursor.setPosition(p.x, p.y, p.visible);
-        };
-        this._lateCursorTimer = setTimeout(settle, 800);
-      } else {
-        this.cursor.setPosition(p.x, p.y, p.visible);
-      }
-      const v = this.viewport;
-      if (v.srcW) this.touch.remoteCursor(p.x / v.srcW, p.y / v.srcH);
-    });
+    c.addEventListener('cursor-pos', e => this._cursorPosition(e.detail));
     c.addEventListener('audio', e => this.audio.packet(e.detail));
     c.addEventListener('audio-mode', e => this._onAudioMode(e.detail));
     c.addEventListener('clip', e => this.clipboard.onRemote(e.detail.text || ''));
@@ -499,10 +523,13 @@ export class Session {
     // Watching only: the keyboard goes too (its toolbar button goes; what's typed would go nowhere).
     if (was.input && !next.input) {
       this._releaseInput();
+      this.cursor?.setMode('watch');
       this.softkbd?.hide();
       this.extraKeys?.hide(); // (kept pinned: it comes back with control)
       toast('View only: they turned off control.', 5000);
     } else if (!was.input && next.input) {
+      this.touch?.releaseAll();
+      this.cursor?.setMode(isTouchPrimary ? 'overlay' : 'css');
       if (this.extraKeysPinned) this.extraKeys?.show();
       toast('You can control the screen now.', 4000);
     }
@@ -561,7 +588,7 @@ export class Session {
   }
 
   selectMonitor(id) {
-    this.mouse.endPinch(true);
+    this._releaseInput();
     this.monitorId = id;
     this.typing?.reset();
     savePrefs(this.prefsId, { monitor: id });
@@ -590,8 +617,11 @@ export class Session {
   // ------------------------------------------------------------------ lifecycle
 
   _releaseInput() {
+    clearTimeout(this._lateCursorTimer);
+    this.cursor?.cancelLocal();
     this.extraKeys?.cancelHold();
     this.mouse?.releaseAll();
+    this.mouse?.unlock?.();
     this.touch?.releaseAll();
     this.keyboard?.releaseAll();
     // Ctrl, Alt, ⌘ or Shift left on from the keys bar would turn the first key after this into a shortcut.
@@ -600,8 +630,11 @@ export class Session {
 
   _wireLifecycle() {
     window.addEventListener('blur', () => {
+      clearTimeout(this._lateCursorTimer);
+      this.cursor?.cancelLocal();
       this.touch.releaseAll();
       this.extraKeys.cancelHold();
+      this.mods?.clear();
     }, { signal: this.life.signal });
     this._onVis = () => {
       if (document.visibilityState === 'hidden') {
@@ -896,6 +929,7 @@ export class Session {
     try { this.keyboard?.detach(); } catch { }
     try { this.mouse?.detach(); } catch { }
     try { this.touch?.detach(); } catch { }
+    try { this.cursor?.dispose(); } catch { }
     this.softkbd?.hide();
     clearTimeout(this.toolbar?.hideTimer);
     this.extraKeys?.hide();
