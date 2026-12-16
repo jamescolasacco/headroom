@@ -163,3 +163,27 @@ test('what is asked of the sound eases back after a calm minute too', () => {
   }
   assert.ok(c.extraMs < asked - 100, `eased to ${c.extraMs} from ${asked}`);
 });
+
+test('a computer whose clock starts again (a reconnect) starts the clock afresh, rather than calling every frame late', () => {
+  const c = new WatchClock();
+  feed(c, { seconds: 600, fps: 10 }); // ten minutes on one connection
+  const jumpsBefore = c.jumps, lateBefore = c.late;
+  // The new connection's clock starts near 0 (a Windows computer's session clock): captures 10 minutes "earlier".
+  const back = 600_000;
+  let r;
+  for (let i = 0; i < 50; i++) {
+    const t = 600_000 + 3000 + i * 100; // ms on the viewer since the start; the computer's new clock says t - back
+    r = c.arrival(HOST0 + (t - back) * 1000, ABS0 + t + PATH);
+  }
+  assert.deepEqual(r, { late: false, jumped: false });
+  assert.equal(c.jumps, jumpsBefore, 'no jumps to live for frames that are on time');
+  assert.equal(c.late, lateBefore);
+  assert.equal(c.delayMs, 120);
+  // A computer that restarted with a clock far ahead of the old one: the same.
+  for (let i = 0; i < 50; i++) {
+    const t = 610_000 + i * 100;
+    r = c.arrival(HOST0 + (t + 3_600_000) * 1000 - 0, ABS0 + t + PATH);
+  }
+  assert.ok(Math.abs(c.offsetMs(ABS0 + 615_000) - (ABS0 - HOST0 / 1000 - 3_600_000 + PATH + 120)) < 0.01);
+  assert.equal(c.jumps, jumpsBefore);
+});

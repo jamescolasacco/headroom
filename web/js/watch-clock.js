@@ -19,6 +19,8 @@
 //     of the last stalled frame doesn't move the delay.
 //   - Sharpening passes (the still screen sent again, sharper) don't count: being late changes nothing on a still
 //     screen. Nor do the first 3 s of a stream (its first picture is a whole one, and floods the link).
+//   - A computer whose clock starts again (a reconnect to a Windows computer, where each session has its own clock;
+//     the computer restarted) starts this clock again too: what it learned was about the other one.
 // With sound on, the sound's playout is the clock (audio/playout.js knows which host moment the speaker plays):
 // the picture follows it. A frame that arrives too late for it asks the sound for more delay (`extraMs`), which the
 // sound takes in its next silence, never inside sound.
@@ -40,6 +42,8 @@ export const WATCH_DEFAULTS = Object.freeze({
   audioStaleMs: 600,   // a sound clock not heard from for this long no longer leads (a suspended context)
   audioHoldMs: 1000,   // the sound waiting for packets holds the picture this long at most
   recoverMs: 1000,     // after a stalled frame, lateness this long doesn't move the delay (the burst that follows)
+  clockBackUs: 2_000_000, // a capture this much earlier than the last one: the computer's clock started again ...
+  clockAheadMs: 10_000,   // ... and so does one this much later than the fastest (no path is that slow: it reconnects)
 });
 
 /** The `p` quantile of `values` (an unsorted array; empty: 0). */
@@ -76,6 +80,14 @@ export class WatchClock {
     this.jumps = 0;
     this.late = 0;
     this.recoverUntil = -Infinity; // the burst after a stall: its lateness doesn't count
+    this.lastUs = null;
+  }
+
+  /** The computer's clock started again: start afresh, keeping only the decode times and the counts. */
+  _restart(at) {
+    const { decodes, jumps, late } = this;
+    this.reset(at);
+    Object.assign(this, { decodes, jumps, late });
   }
 
   /** A frame later than the jump allows: a stall (counted once per stall), and the burst after it doesn't count. */
@@ -140,6 +152,10 @@ export class WatchClock {
    */
   arrival(us, at, refine = false) {
     const c = this.c;
+    if (this.lastUs !== null && (us < this.lastUs - c.clockBackUs || (this.base !== null && at - us / 1000 - this.base > c.clockAheadMs))) {
+      this._restart(at);
+    }
+    this.lastUs = us;
     if (this.startedAt === null) this.startedAt = at;
     const x = at - us / 1000;
     // The fastest arrival, forgotten slowly.
