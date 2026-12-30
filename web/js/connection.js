@@ -343,6 +343,25 @@ export class Connection extends EventTarget {
     const delay = Math.min(5000, 300 * 2 ** Math.min(this.attempt - 1, 4)) * (0.8 + Math.random() * 0.4);
     this.setState('reconnecting', { attempt: this.attempt, reason, inMs: Math.round(delay) });
     this._timers.push(setTimeout(() => this._open(), delay));
+    if (this.attempt >= 2) this._checkCode();
+  }
+
+  /**
+   * A guest who isn't let in yet can't connect: is their code gone (expired, or used up)? A failed socket doesn't
+   * say, and trying a dead code again and again never works (and counts against this address). So the server is asked.
+   */
+  async _checkCode() {
+    if (!this.host.support || this.host.token || this._checking) return;
+    this._checking = true;
+    let gone = false;
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), 8000);
+    try {
+      const r = await fetch(`${this.host.url.replace(/\/$/, '')}/api/info`, { cache: 'no-store', signal: ctl.signal });
+      gone = r.status === 404 && (await r.json())?.error === 'bad-code';
+    } catch { /* no answer: it may be the network, so the retries go on */ } finally { clearTimeout(timer); this._checking = false; }
+    if (!gone || this.closedByUser || this._fatal || this.host.token || this.ws?.readyState === OPEN) return;
+    this._end('', 'bad-code');
   }
 
   /** Reconnect immediately (e.g. app came back to the foreground). */
@@ -356,11 +375,14 @@ export class Connection extends EventTarget {
   }
 
   /** Gives up for good, as when the host ends the session ('ended'): no more reconnecting. */
-  _end(message) {
+  _end(message, code = 'ended') {
     this._clearTimers();
-    this._fatal = { code: 'ended', message };
-    this.emit('fatal', { t: 'error', code: 'ended', message });
-    this.setState('closed', { reason: 'ended', message });
+    const ws = this.ws;
+    this.ws = null;
+    if (ws) { try { ws.close(); } catch { } }
+    this._fatal = { code, message };
+    this.emit('fatal', { t: 'error', code, message });
+    this.setState('closed', { reason: code, message });
   }
 
   close() {
@@ -474,14 +496,20 @@ export class Connection extends EventTarget {
   }
 
   _startPings() {
+    let last = performance.now(), judge = 0;
     const iv = setInterval(() => {
+      const now = performance.now();
+      // This page slept (another app was in front): the silence is its own. The connection may be fine: it gets a
+      // moment to answer the ping below before it counts as dead.
+      if (now - last > 3000) judge = now + 1500;
+      last = now;
       if (!this.ws || this.ws.readyState !== OPEN) return;
       const id = ++this.pingSeq;
       this._pings.set(id, performance.now());
       if (this._pings.size > 20) this._pings.delete(this._pings.keys().next().value);
       this.sendJson({ t: 'ping', id, ts: performance.now() });
       // Zombie-socket watchdog (iOS can leave a dead socket that never fires onclose).
-      if (performance.now() - this.lastMessageAt > 6000 && document.visibilityState === 'visible') {
+      if (now >= judge && now - this.lastMessageAt > 6000 && document.visibilityState === 'visible') {
         console.warn('[conn] no data for 6s; reconnecting');
         this.reconnectNow();
       }

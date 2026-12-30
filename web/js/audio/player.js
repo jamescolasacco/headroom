@@ -116,6 +116,15 @@ export class AudioPlayer extends EventTarget {
     return this.ready;
   }
 
+  /**
+   * A tap, or the page is back: sound the browser stopped goes on. Safari's state after a call, Siri or another app's
+   * sound is 'interrupted'; it often recovers by itself, but not always. (Packets don't do this for an interrupted
+   * one: that would take the sound back from the other app again and again.)
+   */
+  wake() {
+    if (this.enabled && (this.ctx?.state === 'suspended' || this.ctx?.state === 'interrupted')) this.ctx.resume().catch(() => { });
+  }
+
   /** Sets up `ctx`, unless it was closed meanwhile (muted again before it was ready). */
   async _init(ctx) {
     const node = await this._createNode(ctx);

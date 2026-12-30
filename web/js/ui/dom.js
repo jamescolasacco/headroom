@@ -1,4 +1,5 @@
 // Tiny DOM helpers: element builder, toast, bottom-sheet and dialog plumbing.
+import { isTextField } from '../input/screenarea.js';
 
 export function h(tag, attrs = {}, ...children) {
   const el = document.createElement(tag);
@@ -63,26 +64,45 @@ export function trackWindowFront() {
  * How the page was last used, on <html data-input>: "pointer" after a tap or click, "keys" after a key that moves
  * around the page. Focus the page moves by itself (a dialog closing, coming back from a session) then draws its ring
  * only for keyboard users (app.css): Safari draws one after a tap too. The control last pressed is kept, because
- * Safari doesn't focus a button you tap: confirmAction goes back to it.
+ * Safari doesn't focus a button you tap: confirmAction goes back to it. So is the kind of pointer last moved or pressed
+ * ("mouse", "pen" or "touch"), for the message bar (toast).
  */
-let pressed = null;
+let pressed = null, pointerInUse = '';
 export function trackInput() {
   const root = document.documentElement;
   const set = kind => { if (root.dataset.input !== kind) root.dataset.input = kind; };
   addEventListener('pointerdown', e => {
     set('pointer');
     pressed = e.target?.closest?.(CONTROL) || null;
+    pointerInUse = e.pointerType;
   }, true);
+  addEventListener('pointermove', e => { pointerInUse = e.pointerType; }, true);
   addEventListener('keydown', e => {
     if (e.metaKey || e.ctrlKey || e.altKey || MODIFIERS.has(e.key)) return; // a shortcut, or a modifier on its own
     // Typing in a field isn't moving around (a phone's keyboard types too); Tab and Escape always are.
-    if (e.key === 'Tab' || e.key === 'Escape' || !typingIn(e.target)) set('keys');
+    if (e.key === 'Tab' || e.key === 'Escape' || !isTextField(e.target)) set('keys');
   }, true);
 }
 const CONTROL = 'button, a[href], input, select, textarea, summary, [tabindex]:not([tabindex="-1"])';
 const MODIFIERS = new Set(['Shift', 'Control', 'Alt', 'Meta', 'CapsLock', 'Fn']);
-const typingIn = el => !!el?.matches?.('textarea, [contenteditable]:not([contenteditable="false"]), '
-  + 'input:not([type=checkbox], [type=radio], [type=button], [type=submit], [type=reset], [type=range], [type=color], [type=file])');
+/**
+ * Focus for a form the page comes back to by itself (a session ended, signed out): its first field, ready to type. After
+ * a tap it's the form's heading: a phone opens its keyboard for a field, and nobody asked for it.
+ */
+export function focusForm(form) {
+  const heading = form?.querySelector('h2'), first = form?.querySelector('input:not([type=hidden])');
+  const el = pointerInUse === 'touch' && heading ? heading : first;
+  if (el && el === heading) el.setAttribute('tabindex', '-1');
+  el?.focus({ preventScroll: true });
+}
+
+/**
+ * Before a dialog or sheet opens after a tap: a text field lets go of the focus (and its keyboard goes). Both give focus
+ * back as they close, and on a phone that brought the keyboard up again, unasked.
+ */
+function leaveField() {
+  if (pointerInUse === 'touch' && isTextField(document.activeElement)) document.activeElement.blur();
+}
 
 /**
  * Tells screen readers about something that changed, politely. The region (#announcer) is always in the page and
@@ -100,6 +120,13 @@ export function announce(message) {
 }
 
 let toastTimer = 0, toastLeft = 0, toastSince = 0, toastWired = false;
+/**
+ * Only the pointer in use (trackInput: the one last moved or pressed), and one that hovers, holds a message by resting
+ * on it. After a tap, Safari on a phone reports a mouse where the finger was: it enters whatever opens under that spot,
+ * like the message, and never leaves, as nothing moves it (a tap on a session's screen moves the hover without telling
+ * the page). It was never moved or pressed, so it doesn't count.
+ */
+const restsOnToast = e => e.pointerType !== 'touch' && e.pointerType === pointerInUse;
 const hideToast = el => {
   if (el.hidePopover && el.matches(':popover-open')) { try { el.hidePopover(); } catch { } }
   else el.hidden = true;
@@ -110,7 +137,7 @@ function armToast(el) {
   toastSince = Date.now();
   toastTimer = setTimeout(() => hideToast(el), toastLeft);
 }
-/** Stops the countdown (pointer on the message, or the tab in the background): nobody misses a message. */
+/** Stops the countdown (a mouse on the message, or the tab in the background): nobody misses a message. */
 function pauseToast() {
   if (!toastTimer) return;
   clearTimeout(toastTimer);
@@ -127,8 +154,10 @@ export function toast(message, ms, lead) {
   if (!el) return;
   if (!toastWired) {
     toastWired = true;
-    el.addEventListener('pointerenter', pauseToast);
-    el.addEventListener('pointerleave', () => { if (!toastTimer) armToast(el); });
+    // Moving on it counts too: a real mouse taking over from the one a tap left there enters nothing new.
+    el.addEventListener('pointerenter', e => { if (restsOnToast(e)) pauseToast(); });
+    el.addEventListener('pointermove', e => { if (restsOnToast(e)) pauseToast(); });
+    el.addEventListener('pointerleave', () => { if (!toastTimer && !el.hidden) armToast(el); });
     document.addEventListener('visibilitychange', () => { if (document.hidden) pauseToast(); else if (!toastTimer && el.textContent) armToast(el); });
     el.addEventListener('toggle', e => { if (e.newState === 'closed') { el.hidden = true; el.textContent = ''; clearTimeout(toastTimer); toastTimer = 0; } });
   }
@@ -225,6 +254,7 @@ function trackScrolled(dlg) {
 export function openSheet(build, { onClose, label } = {}) {
   const sheet = document.getElementById('sheet');
   const backdrop = document.getElementById('sheet-backdrop');
+  leaveField();
   const opener = document.activeElement;
   const openerName = opener?.getAttribute?.('aria-label');
   closeSheet();
@@ -262,6 +292,8 @@ export function openSheet(build, { onClose, label } = {}) {
     else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
   };
   const close = () => {
+    // (Said before it goes: a browser may not tell the page that a field it removes lost the focus, and its keyboard.)
+    if (sheet.contains(document.activeElement)) document.activeElement.blur();
     sheet.hidden = true; backdrop.hidden = true; sheet.replaceChildren();
     backdrop.removeEventListener('pointerdown', close);
     sheet.removeEventListener('keydown', onKey);
@@ -275,12 +307,27 @@ export function openSheet(build, { onClose, label } = {}) {
   backdrop.addEventListener('pointerdown', close);
   sheet.addEventListener('keydown', onKey);
   sheetClose = close;
-  // Focus the selected option, else the first control (keyboard users land inside; pointer users don't see a ring).
+  // Focus the selected option, else the first control (keyboard users land inside; pointer users don't see a ring: a
+  // text field always shows one, so after a tap it isn't a field).
+  const tapped = document.documentElement.dataset.input === 'pointer';
   const first = sheet.querySelector('.item.active, [aria-pressed="true"]')
-    || sheet.querySelector('button:not(.sheet-close):enabled, input:enabled:not([hidden]), textarea:enabled, select:enabled, [tabindex="0"]');
+    || [...sheet.querySelectorAll('button:not(.sheet-close):enabled, input:enabled:not([hidden]), textarea:enabled, select:enabled, [tabindex="0"]')]
+      .find(el => !(tapped && isTextField(el)));
   first?.focus({ preventScroll: true });
   if (!sheet.contains(document.activeElement)) sheet.querySelector('.sheet-close').focus({ preventScroll: true });
   return close;
+}
+
+/**
+ * Scrolls a sheet so `field` shows, with its whole row (its buttons) if there's room. Only the sheet moves:
+ * scrollIntoView would shift the page behind it too.
+ */
+export function scrollToField(sheet, field, gap = 8) {
+  const view = sheet.getBoundingClientRect(), row = field.closest('.row')?.getBoundingClientRect();
+  const r = row && row.height <= view.height - 2 * gap ? row : field.getBoundingClientRect();
+  let by = Math.max(0, r.bottom + gap - view.bottom);
+  if (r.top - by < view.top + gap) by = r.top - view.top - gap;
+  if (Math.abs(by) >= 1) sheet.scrollTop += by;
 }
 
 export function closeSheet() { sheetClose?.(); }
@@ -314,6 +361,7 @@ export function segmented(options, value, onChange, label) {
  */
 export function dialog(build) {
   const dlg = document.getElementById('dlg');
+  leaveField();
   const opener = document.activeElement;
   dlg.replaceChildren();
   return new Promise(resolve => {
@@ -358,6 +406,7 @@ export function dialog(build) {
 export function confirmAction({ title, message, confirm, run }) {
   const dlg = document.getElementById('dlg-confirm');
   if (!dlg) return Promise.resolve(false);
+  leaveField();
   // The button that asked: after a tap Safari leaves focus on whatever held it (often the dialog underneath).
   const opener = document.documentElement.dataset.input === 'pointer' && pressed?.isConnected ? pressed : document.activeElement;
   return new Promise(resolve => {

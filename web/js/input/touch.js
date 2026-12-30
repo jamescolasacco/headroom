@@ -26,6 +26,7 @@ const SLOP = 9;              // px before a touch counts as movement
 const SCROLL_SLOP = 6;       // parallel travel of two contacts is less ambiguous than one finger moving
 const SECOND_FINGER_MS = 72; // allow a second finger to land before committing a short direct-touch drag
 const FINGER_SLOP = 3;       // below this, treat an individual contact as stationary
+const LONE_FINGER = 24;      // one of two fingers moved this far past the other, resting one (not towards or away from it): a scroll
 const PAIRED_LIFT_MS = 64;   // the two final coordinates can arrive in separate pointerup events
 const TAP_MS = 280;
 const HOLD_MS = 450;
@@ -37,6 +38,8 @@ const MULTI_CLICK_MS = 500, DOUBLE_TAP_PX = 36;
 // A two-finger tap opens the context menu immediately. Its separate right-button drag avoids a double right-click.
 const CLICK_APART_MS = 1000, CLICK_APART_PT = 6;
 const SCROLL_K = 2.2;        // wheel units per CSS px of finger travel
+// Momentum: the fingers' speed over their last FLING_MS, if they were still sliding FLING_FRESH_MS before the lift.
+const FLING_MS = 80, FLING_FRESH_MS = 60;
 // Trackpad mode: how far the pointer moves for a finger movement on screen. Gentle acceleration: slow movements
 // already go 1.5× as far (fine aim shouldn't crawl), quick ones up to 2.6× (to cross the screen), ramping between
 // 0.2 and 1.4 px/ms of finger speed. (The "Pointer speed" setting multiplies both.)
@@ -45,6 +48,16 @@ const ACCEL_MIN = 1.5, ACCEL_MAX = 2.6, ACCEL_FROM = 0.2, ACCEL_TO = 1.4;
 function movingTogether(a, b) {
   const ax = a.x - a.mx, ay = a.y - a.my, bx = b.x - b.mx, by = b.y - b.my;
   return Math.min(Math.hypot(ax, ay), Math.hypot(bx, by)) >= FINGER_SLOP && ax * bx + ay * by > 0;
+}
+
+/**
+ * When the finger did it, not when the page got round to it: while the page is busy (a new picture, the keyboard sliding
+ * in) events wait and then arrive together. Timed by their arrival, a swipe lost its momentum or got a huge one, and a
+ * tap could count as a hold. (A time that can't be right, from another clock or after a sleep, falls back to now.)
+ */
+function timeOf(e) {
+  const now = performance.now(), t = e?.timeStamp;
+  return t > 0 && t <= now && now - t < 1000 ? t : now;
 }
 
 export class TouchInput {
@@ -284,12 +297,12 @@ export class TouchInput {
     if (this.touches.has(e.pointerId) || (e.isPrimary && this.touches.size)) this.releaseAll();
     this._stopInertia();
     try { this.ctx.layer.setPointerCapture(e.pointerId); } catch { }
-    const now = performance.now();
+    const now = timeOf(e);
     this.touches.set(e.pointerId, { x: e.clientX, y: e.clientY, sx: e.clientX, sy: e.clientY, t: now });
 
     if (this.touches.size === 1) {
       // Seed the trackpad cursor from the host's real position.
-      if (this.mode === 'trackpad' && now - this.cursorLocalAt > 400 && !this.buttonDown) {
+      if (this.mode === 'trackpad' && performance.now() - this.cursorLocalAt > 400 && !this.buttonDown) {
         const n = this.ctx.cursor.normalized;
         if (Number.isFinite(n.nx) && Number.isFinite(n.ny)) this.cursor = n;
       }
@@ -322,7 +335,7 @@ export class TouchInput {
       for (const p of this.touches.values()) { p.mx = p.x; p.my = p.y; }
       this.g.lifted = null;
       this.g.singleMoveAt = null;
-      this.g.samples = [];
+      this.g.samples = [{ from: now, t: now, x: c.x, y: c.y }];
       if (this.g.kind !== 'pinch' && this.g.kind !== 'scroll' && this.g.kind !== 'pan3' && this.g.kind !== 'rightdrag') {
         if (this.g.kind !== 'multi-pending') {
           // Where the fingers came down; two of them again right after a two-finger tap: moving them is a
@@ -337,7 +350,7 @@ export class TouchInput {
       this.g.cx = c.x; this.g.cy = c.y; this.g.spread0 = this._spread(); this.g.spread = this.g.spread0;
       // A finger joining a pinch (lifted and put back): the zoom goes on from how the fingers are now.
       this.g.pinchSpread = this.g.spread0; this.g.pinchX = c.x; this.g.pinchY = c.y;
-      this.g.vx = 0; this.g.vy = 0; this.g.lastMoveT = now;
+      this.g.lastMoveT = now;
     }
   }
 
@@ -368,13 +381,13 @@ export class TouchInput {
     const t = this.touches.get(e.pointerId);
     if (!t || !this.g) return;
     e.preventDefault();
-    this._moveContact(t, e.clientX, e.clientY);
+    this._moveContact(t, e.clientX, e.clientY, timeOf(e));
   }
 
-  _moveContact(t, x, y, commit = false) {
-    const now = performance.now();
+  /** `now`: when the finger got there (timeOf). */
+  _moveContact(t, x, y, now, commit = false) {
     const px = t.x, py = t.y;
-    t.x = x; t.y = y;
+    t.x = x; t.y = y; t.t = now;
     const g = this.g;
     const v = this.ctx.viewport;
 
@@ -407,7 +420,7 @@ export class TouchInput {
         g.moved = true;
         if (!commit && this.mode === 'touch' && !g.holding && !v.zoomed &&
             now - g.start < SECOND_FINGER_MS && Math.hypot(dx, dy) < 3 * SLOP) {
-          g.dragTimer ??= setTimeout(() => this._moveContact(t, t.x, t.y, true), SECOND_FINGER_MS - (now - g.start));
+          g.dragTimer ??= setTimeout(() => this._moveContact(t, t.x, t.y, t.t, true), SECOND_FINGER_MS - (performance.now() - g.start));
           return;
         }
         clearTimeout(g.dragTimer);
@@ -436,16 +449,32 @@ export class TouchInput {
       return;
     }
 
-    if (this.touches.size >= 2 && !g.multiFrame) {
-      g.multiFrame = requestAnimationFrame(() => {
+    if (this.touches.size >= 2) {
+      this._sample(g, now);
+      g.multiFrame ||= requestAnimationFrame(() => {
         g.multiFrame = 0;
-        if (g === this.g && this.touches.size >= 2) this._multiMove(g);
+        if (g === this.g && this.touches.size >= 2) this._multiMove(g, Math.max(...[...this.touches.values()].map(p => p.t)));
       });
     }
   }
 
-  _multiMove(g) {
-    const now = performance.now(), v = this.ctx.viewport;
+  /**
+   * Where the fingers' centre was, for the speed of a scroll as they lift. Kept for every report, not every frame: a
+   * whole swipe can arrive between two frames of a busy page. Two fingers report separately, often less than a
+   * millisecond apart: that's one place, not a leap at an absurd speed.
+   */
+  _sample(g, now) {
+    if (g.kind !== 'multi-pending' && g.kind !== 'scroll') return;
+    const s = g.samples, last = s[s.length - 1], c = this._centroid();
+    if (last && g.kind === 'multi-pending' && now - last.t > FLING_MS) s.length = 0; // they rested first: that's not part of the swipe
+    if (s.length && now - last.from < 4) { last.t = now; last.x = c.x; last.y = c.y; }
+    else s.push({ from: now, t: now, x: c.x, y: c.y });
+    while (s.length > 2 && now - s[1].t > FLING_MS) s.shift();
+  }
+
+  /** `now`: when the fingers got where they are (timeOf). */
+  _multiMove(g, now) {
+    const v = this.ctx.viewport;
     const points = [...this.touches.values()];
     if (g.lifted) {
       // Only parallel travel can complete a scroll. Pinching ends at the first lift,
@@ -467,7 +496,8 @@ export class TouchInput {
       if (points.length === 2) {
         const [a, b] = points;
         const ta = Math.hypot(a.x - a.mx, a.y - a.my), tb = Math.hypot(b.x - b.mx, b.y - b.my);
-        together = movingTogether(a, b);
+        const alone = Math.min(ta, tb) < FINGER_SLOP && Math.max(ta, tb) >= LONE_FINGER && pinchDelta < Math.max(ta, tb) / 2;
+        together = alone || movingTogether(a, b);
         // A fingertip can roll as it lifts from an otherwise stationary two-finger tap.
         if (Math.min(ta, tb) < FINGER_SLOP && Math.max(ta, tb) <= 14) return;
         if (Math.max(ta, tb) > SLOP) g.moved = true;
@@ -514,13 +544,6 @@ export class TouchInput {
       v.panBy(dcx, dcy);
     } else if (g.kind === 'scroll') {
       this._scroll(dcx, dcy, g);
-      // Velocity over a ~80 ms window of centroid samples: each finger reports separately (often
-      // <1 ms apart), so per-event deltas would give absurd speeds and a huge fling.
-      (g.samples ||= []).push({ t: now, x: c.x, y: c.y });
-      while (g.samples.length > 2 && now - g.samples[1].t > 80) g.samples.shift();
-      const s0 = g.samples[0];
-      const span = now - s0.t;
-      if (span >= 16) { g.vx = (c.x - s0.x) / span; g.vy = (c.y - s0.y) / span; }
     }
     g.cx = c.x; g.cy = c.y; g.lastMoveT = now;
   }
@@ -541,8 +564,8 @@ export class TouchInput {
       if (Math.abs(g.cross) >= 2 * SCROLL_SLOP) {
         if (horizontal) dy = g.cross; else dx = g.cross;
         g.axis = horizontal ? 'y' : 'x';
-        g.samples = [];
-        g.vx = g.vy = g.cross = this.scrollAccX = this.scrollAccY = 0;
+        g.samples = g.samples.slice(-1);
+        g.cross = this.scrollAccX = this.scrollAccY = 0;
         g.sentStep = false;
       }
     }
@@ -584,29 +607,29 @@ export class TouchInput {
     if (!t) return;
     e.preventDefault();
     // Pointerup can carry movement that was never delivered as a separate pointermove.
-    const g = this.g;
+    const g = this.g, now = timeOf(e);
     if (g && (t.x !== e.clientX || t.y !== e.clientY || (g.kind === 'pending' && g.dragTimer))) {
-      this._moveContact(t, e.clientX, e.clientY, true);
+      this._moveContact(t, e.clientX, e.clientY, now, true);
     }
     if (this.touches.size >= 2 && (g?.multiFrame || g?.kind === 'multi-pending')) {
       cancelAnimationFrame(g.multiFrame);
       g.multiFrame = 0;
-      this._multiMove(g);
+      this._multiMove(g, now);
     } else if (g?.kind === 'multi-pending' && g.lifted) {
       // Both releases now have coordinates. Use the original centre and spacing once.
       g.cx = g.ox; g.cy = g.oy; g.spread0 = g.lifted.spread;
-      this._multiMove(g);
+      this._multiMove(g, now);
     }
     this.touches.delete(e.pointerId);
     if (g?.kind === 'pan3' && this.touches.size < 3) g.kind = 'multi-done';
-    if (g?.kind === 'scroll' && this.touches.size < 2) this._endScroll(g);
+    if (g?.kind === 'scroll' && this.touches.size < 2) this._endScroll(g, false, now);
     if (g?.kind === 'pinch' && this.touches.size < 2) this.ctx.endPinch();
     if (!g) return;
     if (this.touches.size > 0) {
       // Keep the first lift only while a two-finger gesture is still undecided.
       if (g.kind === 'multi-pending' && g.fingers === 2) {
         const [other] = this.touches.values();
-        g.lifted = { point: t, other: { ...other }, at: performance.now(), spread: g.spread0 };
+        g.lifted = { point: t, other: { ...other }, at: now, spread: g.spread0 };
       }
       // Fingers lifting one by one: recompute the reference for the remaining ones.
       const c = this._centroid();
@@ -616,19 +639,20 @@ export class TouchInput {
     }
     clearTimeout(g.holdTimer);
     clearTimeout(g.dragTimer);
-    const now = performance.now();
     const dur = now - g.start;
+    // A busy page can run the hold's timer before it hands over a lift that came first: that was a tap.
+    const heldStill = g.holdFired && dur >= HOLD_MS;
     this.g = null;
 
     switch (g.kind) {
       case 'pending': {
-        if (g.holdFired && g.holding) {
+        if (heldStill && g.holding) {
           // A tap followed by a stationary hold releases the same button.
           this._letGo();
           this.lastTap = null;
           return;
         }
-        if (g.holdFired) {
+        if (heldStill) {
           // Hold + release without moving = right click.
           const p = this.mode === 'trackpad' ? this._cursorClient() : { x: t.sx, y: t.sy };
           if (this.mode === 'touch') { const r = this.ctx.viewport.toRemote(t.sx, t.sy); this._moveTo(r.nx, r.ny); }
@@ -700,7 +724,7 @@ export class TouchInput {
     return false;
   }
 
-  _endScroll(g, cancel = false) {
+  _endScroll(g, cancel = false, now = performance.now()) {
     g.kind = 'multi-done';
     g.moved = true;
     if (g.modified) {
@@ -709,13 +733,15 @@ export class TouchInput {
       return;
     }
     if (cancel || g.stepped || g.physicalModifier || this._modifierDown() || !this.ctx.inputAllowed()) return;
-    const fresh = g.samples?.length && performance.now() - g.samples[g.samples.length - 1].t < 60;
-    if (fresh) this._startInertia(g);
+    const s = g.samples, from = s[0], to = s[s.length - 1];
+    if (s.length < 2 || now - to.t >= FLING_FRESH_MS || to.t - from.t < 8) return; // (8: two reports of a 120 Hz screen)
+    this._startInertia(g, (to.x - from.x) / (to.t - from.t), (to.y - from.y) / (to.t - from.t));
   }
 
-  _startInertia(g) {
-    let vx = g.axis === 'y' ? 0 : Math.max(-4, Math.min(4, g.vx || 0));
-    let vy = g.axis === 'x' ? 0 : Math.max(-4, Math.min(4, g.vy || 0));
+  /** `vx`, `vy`: the fingers' speed as they lifted, px/ms. */
+  _startInertia(g, vx, vy) {
+    vx = g.axis === 'y' ? 0 : Math.max(-4, Math.min(4, vx));
+    vy = g.axis === 'x' ? 0 : Math.max(-4, Math.min(4, vy));
     if (Math.hypot(vx, vy) < 0.15) return;
     let last = performance.now();
     const step = () => {

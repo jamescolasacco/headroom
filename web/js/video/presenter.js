@@ -42,8 +42,8 @@ export class VideoPresenter extends EventTarget {
         const { track } = await this._workerReply({ type: 'init', mode: 'vtg' }, 'track');
         if (this.closed) { track?.stop(); return; }
         this.video.srcObject = new MediaStream([track]);
-        this.video.play().catch(err => console.warn('[video] play() rejected', err));
         mode = 'vtg';
+        this.play();
       } else if (caps.decoder && canvas) {
         const off = this.canvas.transferControlToOffscreen();
         this.worker.postMessage({ type: 'init', mode: 'canvas', canvas: off }, [off]);
@@ -70,6 +70,15 @@ export class VideoPresenter extends EventTarget {
     this.video.hidden = mode !== 'vtg';
     console.info(`[video] render path: ${mode}`);
     this.emit('mode', { mode });
+  }
+
+  /**
+   * Starts the <video> if it isn't playing. An iPhone in Low Power Mode refuses unless there was a tap just before (a
+   * computer that took a while to answer), and can pause it later: tried again at every tap and when the page is back.
+   */
+  play() {
+    if (this.closed || !this.video.srcObject || !this.video.paused) return;
+    this.video.play().catch(err => console.warn('[video] play() rejected', err));
   }
 
   async _workerReply(request, replyType) {

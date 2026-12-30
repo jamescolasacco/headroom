@@ -2,9 +2,9 @@
 // The stage element is sized in *encoded* pixels and transformed (GPU) — cheap at any zoom.
 //
 // The picture lives between `insetTop` (the status bar or notch, on a phone) and `insetBottom` (a phone's toolbar
-// and the extra-keys bar). While the on-screen keyboard is up the visible area shrinks, but the picture keeps its
-// size and pans instead (so the part you're typing into stays readable); the session calls layout() when the
-// visible area changes.
+// and the extra-keys bar). While the on-screen keyboard is up the visible area shrinks, but the picture keeps the
+// size it has without one and pans instead (so the part you're typing into stays readable); the session calls layout()
+// when the visible area changes.
 
 export class Viewport extends EventTarget {
   constructor(viewer, stage) {
@@ -20,7 +20,8 @@ export class Viewport extends EventTarget {
     this.insetTop = 0;               // the status bar or notch (a phone)
     this.insetBottom = 0;            // a phone's toolbar and the extra-keys bar
     this.keyboard = false;           // the on-screen keyboard is up
-    this.restW = 0; this.restH = 0;  // the picture's area the last time the keyboard was down
+    this.covered = 0;                // how much of the page it covers
+    this.rest = null;                // without the keyboard: { cw, full (the viewer's height), bottom (its bars), ch }
     this.base = 1;
   }
 
@@ -53,8 +54,9 @@ export class Viewport extends EventTarget {
     this.layout();
   }
 
-  /** The on-screen keyboard came up or went away (set before the visible area changes). */
-  setKeyboard(open) {
+  /** The on-screen keyboard is up (`covered`: how much of the page it covers so far) or not. */
+  setKeyboard(open, covered = 0) {
+    this.covered = covered;
     if (open === this.keyboard) return;
     this.keyboard = open;
     this.layout();
@@ -64,10 +66,8 @@ export class Viewport extends EventTarget {
     if (!this.encW) return;
     const rect = this.viewer.getBoundingClientRect(); // the session follows the visible area (session.js)
     this.cw = rect.width;
-    this.ch = Math.max(60, rect.height - this.insetTop - this.insetBottom);
-    // Fit to the area as it is without the keyboard: when it comes up the picture keeps its size and pans.
-    if (!this.keyboard || !this.restH || Math.abs(this.restW - this.cw) > 1) { this.restW = this.cw; this.restH = this.ch; }
-    const fitH = this.keyboard ? Math.max(this.ch, this.restH) : this.ch;
+    this.ch = Math.max(1, rect.height - this.insetTop - this.insetBottom); // what really shows, however little
+    const fitH = this._restHeight(rect);
     const dpr = window.devicePixelRatio || 1;
     const fit = Math.min(this.cw / this.encW, fitH / this.encH);
     if (this.mode === 'actual') this.base = (this.srcW / this.encW) / dpr;
@@ -76,6 +76,20 @@ export class Viewport extends EventTarget {
     if (!keepCenter) { this.ox = 0; this.oy = this.insetTop; }
     this._clamp();
     this._apply();
+  }
+
+  /**
+   * The height the picture fits in: its area without the keyboard, so it keeps its size when one comes up. If the phone
+   * turned meanwhile, that's worked out from what the keyboard covers and the bars there were.
+   */
+  _restHeight(rect) {
+    const full = rect.height + (this.keyboard ? this.covered : 0), r = this.rest;
+    if (!this.keyboard) this.rest = { cw: this.cw, full, bottom: this.insetBottom, ch: Math.max(60, this.ch) };
+    else if (!r || Math.abs(r.cw - this.cw) > 1 || Math.abs(r.full - full) > 1) {
+      const bottom = r?.bottom ?? this.insetBottom;
+      this.rest = { cw: this.cw, full, bottom, ch: Math.max(60, full - this.insetTop - bottom) };
+    }
+    return this.rest.ch;
   }
 
   _clamp() {

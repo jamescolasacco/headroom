@@ -172,3 +172,23 @@ test('a remote clipboard with no text (nothing copied, an image, over the limit)
     delete navigator.clipboard;
   }
 });
+
+test('coming back to the window sends only text copied here since, never an old copy over the computer\'s newer one', async t => {
+  let local = 'mine';
+  const { clip, sent, written } = fixture(t, { readText: async () => local });
+  const written2 = navigator.clipboard.writeText;
+  navigator.clipboard.writeText = async s => { local = s.replace(/\n/g, '\r\n'); return written2(s); }; // (as Windows does)
+  await clip._readLocalIfGranted();
+  assert.deepEqual(sent, ['mine'], 'the first look: the computer hasn\'t had it');
+  // Copied on the computer while this window was behind another one: nothing can be written here yet.
+  clip.onRemote('theirs\nnewer');
+  await clip._readLocalIfGranted();
+  await new Promise(r => setImmediate(r));
+  assert.deepEqual(sent, ['mine']);
+  assert.deepEqual(written, ['theirs\nnewer'], 'and the copy arrives here');
+  await clip._readLocalIfGranted();
+  assert.deepEqual(sent, ['mine'], 'what was just written here isn\'t sent back');
+  local = 'copied here';
+  await clip._readLocalIfGranted();
+  assert.deepEqual(sent, ['mine', 'copied here']);
+});

@@ -26,13 +26,14 @@ function harness(fetch) {
       };
     },
   };
-  vm.runInNewContext(worker, { URL, caches, fetch, location: { origin }, self: {
+  vm.runInNewContext(worker, { URL, caches, fetch, clearTimeout, setTimeout: (f, ms) => setTimeout(f, ms / 50), // 3 s: 60 ms here
+    location: { origin }, self: {
     clients: { claim() {} }, skipWaiting() {}, addEventListener(event, cb) { handlers[event] = cb; },
   } });
-  async function fire(event, request) {
+  async function fire(event, request, more = {}) {
     const waits = [];
     let result;
-    handlers[event]({ request, waitUntil: p => waits.push(p), respondWith: p => { result = p; } });
+    handlers[event]({ request, ...more, waitUntil: p => waits.push(p), respondWith: p => { result = p; } });
     const response = await result;
     await Promise.all(waits);
     return response;
@@ -87,4 +88,29 @@ test('cache refreshes are scoped to the shell and survive a cache write failure'
   reply = new Response('live');
   h.caches.open = async () => { throw new Error('storage unavailable'); };
   assert.equal(await (await h.fire('fetch', request)).text(), 'live');
+});
+
+test('a page that takes too long opens from the cache, with every file of it, and only then', async () => {
+  const asked = [];
+  let wait = 0;
+  const h = harness(async request => {
+    asked.push(new URL(request.url).pathname);
+    await new Promise(r => setTimeout(r, wait));
+    return new Response('newer deploy');
+  });
+  await h.fire('install');
+  const page = path => ({ url: origin + path, method: 'GET', mode: 'navigate', headers: new Headers() });
+  const file = path => new Request(origin + path);
+  wait = 400;
+  assert.match(await (await h.fire('fetch', page('/'), { resultingClientId: 'slow' })).text(), /<title>Headroom<\/title>/);
+  asked.length = 0;
+  assert.doesNotMatch(await (await h.fire('fetch', file('/js/app.js'), { clientId: 'slow' })).text(), /newer deploy/);
+  assert.deepEqual(asked, [], 'its files come from the same copy, without waiting for the network');
+  // Another page, on a network that answers in time (say that one, reloaded): all from the network.
+  wait = 5;
+  assert.equal(await (await h.fire('fetch', page('/'), { clientId: 'slow', resultingClientId: 'quick' })).text(), 'newer deploy');
+  assert.equal(await (await h.fire('fetch', file('/js/app.js'), { clientId: 'quick' })).text(), 'newer deploy');
+  // Nothing stored: it waits, however long it takes.
+  const bare = harness(async () => { await new Promise(r => setTimeout(r, 150)); return new Response('at last'); });
+  assert.equal(await (await bare.fire('fetch', page('/'), { resultingClientId: 'first' })).text(), 'at last');
 });

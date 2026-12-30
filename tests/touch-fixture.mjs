@@ -82,7 +82,9 @@ export function touchFixture(t, { mode = 'trackpad', srcW = 1280, srcH = 720, sc
   globalThis.requestAnimationFrame = fn => { frames.set(++nextId, fn); return nextId; };
   globalThis.cancelAnimationFrame = id => { frames.delete(id); };
   Object.defineProperty(globalThis, 'performance', { value: { now: () => clock.now }, configurable: true, writable: true });
+  let touch;
   t.after(() => {
+    touch?.detach(); // while its timers and frames are still the simulated ones
     globalThis.setTimeout = saved.setTimeout; globalThis.clearTimeout = saved.clearTimeout;
     globalThis.requestAnimationFrame = saved.requestAnimationFrame; globalThis.cancelAnimationFrame = saved.cancelAnimationFrame;
     Object.defineProperty(globalThis, 'performance', saved.performance);
@@ -141,13 +143,14 @@ export function touchFixture(t, { mode = 'trackpad', srcW = 1280, srcH = 720, sc
     endPinch: cancel => local.endPinch.push(!!cancel),
     screenScale: () => screenScale,
   };
-  const touch = new TouchInput(ctx);
+  touch = new TouchInput(ctx);
   touch.setMode(mode);
   touch.attach();
-  t.after(() => touch.detach());
 
+  // Each event carries the time the finger did it (timeStamp): now, or `state.at` for one the page handles late.
   const fire = (type, id, x, y) => {
     const e = Object.assign(new Event(type, { cancelable: true }), { pointerType: 'touch', pointerId: id, clientX: x, clientY: y });
+    Object.defineProperty(e, 'timeStamp', { value: state.at ?? clock.now });
     layer.dispatchEvent(e);
     return e;
   };

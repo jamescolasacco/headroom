@@ -307,3 +307,180 @@ test('a guest whose tries connect but never get back in also ends once its resum
   assert.deepEqual(fatal.map(f => f.code), ['ended']);
   assert.equal(c.ws, null);
 });
+
+test('a guest still waiting to be let in stops trying once their code is gone, and only then', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const realFetch = globalThis.fetch;
+  t.after(() => { globalThis.fetch = realFetch; });
+  const settle = () => new Promise(r => setImmediate(r));
+  const asked = [];
+  let answer;
+  globalThis.fetch = async url => { asked.push(url); return answer(); };
+  const reply = (status, body) => () => ({ status, json: async () => body });
+  const drop = c => c.ws.onclose({ code: 1006, reason: '' });
+  const start = (more = {}) => {
+    const c = new Connection({ url: 'https://relay.test/c/1234', name: 'Studio Mac', support: { code: '123456789', name: 'Sam' }, ...more });
+    const fatal = [];
+    c.addEventListener('fatal', e => fatal.push(e.detail.code));
+    t.after(() => c.close());
+    c.connect();
+    return { c, fatal };
+  };
+  /** One failed attempt, then the wait before the next. */
+  const failOnce = async c => { drop(c); await settle(); t.mock.timers.tick(7000); };
+
+  // A lost network, a busy server or a sleeping computer: the retries go on.
+  for (const a of [() => { throw new TypeError('no network'); }, reply(429, { error: 'rate-limited' }), reply(503, { error: 'offline' }), reply(200, { host: { id: 'x' } })]) {
+    answer = a;
+    const { c, fatal } = start();
+    for (let i = 0; i < 4; i++) await failOnce(c);
+    assert.deepEqual(fatal, []);
+    assert.ok(c.ws, 'it tried again');
+  }
+
+  // The code expired or was used up: it says so, and nothing more goes out.
+  asked.length = 0;
+  answer = reply(404, { error: 'bad-code' });
+  const { c, fatal } = start();
+  await failOnce(c);
+  assert.deepEqual(asked, [], 'one drop alone is not asked about');
+  drop(c);
+  await settle();
+  assert.deepEqual(asked, ['https://relay.test/c/1234/api/info']);
+  assert.deepEqual(fatal, ['bad-code']);
+  assert.equal(c.state, 'closed');
+  t.mock.timers.tick(60_000);
+  assert.equal(c.ws, null);
+
+  // Let in meanwhile, or accepted before: never.
+  const late = start();
+  await failOnce(late.c);
+  drop(late.c);
+  t.mock.timers.tick(7000);
+  late.c.ws.open();
+  await settle();
+  assert.deepEqual(late.fatal, [], 'connected again before the answer came');
+  asked.length = 0;
+  const accepted = start({ token: 'resume-key', url: 'https://relay.test/r/abcdefghijklmnop' });
+  for (let i = 0; i < 4; i++) await failOnce(accepted.c);
+  assert.deepEqual([asked, accepted.fatal], [[], []]);
+});
+
+test('back from another app, a connection that still answers is kept; one that doesn\'t is replaced', t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  let clock = 1000;
+  t.mock.method(performance, 'now', () => clock);
+  const hadDocument = globalThis.document;
+  globalThis.document = { visibilityState: 'visible' };
+  t.after(() => { globalThis.document = hadDocument; });
+  const pass = ms => { for (let i = 0; i < ms; i += 1000) { clock += 1000; t.mock.timers.tick(1000); } };
+  /** The phone freezes the page: time goes by, no timer runs; the overdue one fires when it's back. */
+  const sleep = ms => { clock += ms; t.mock.timers.tick(1000); };
+  const start = () => {
+    const c = new Connection({ url: 'https://host.test', token: 'x' });
+    t.after(() => c.close());
+    c.connect();
+    c.ws.open();
+    c.ws.message({ t: 'welcome' });
+    return c;
+  };
+  const alive = start(), socket = alive.ws;
+  sleep(30_000);
+  assert.equal(alive.ws, socket, 'it is asked first');
+  assert.equal(JSON.parse(socket.sent.at(-1)).t, 'ping');
+  clock += 100;
+  socket.message({ t: 'pong', id: alive.pingSeq });
+  pass(4000);
+  assert.equal(alive.ws, socket);
+  alive.close();
+
+  const dead = start(), old = dead.ws;
+  sleep(30_000);
+  pass(2000);
+  assert.notEqual(dead.ws, old, 'no answer: a new connection within 2 s');
+  dead.close();
+
+  // Silence while the page was awake all along: as before.
+  const silent = start(), was = silent.ws;
+  pass(6000);
+  assert.equal(silent.ws, was);
+  pass(1000);
+  assert.notEqual(silent.ws, was);
+});
+
+test('a picture the phone refused to start is started by the next tap, once', async t => {
+  let calls = 0;
+  const video = { srcObject: null, paused: true, play: async () => { calls++; if (calls === 1) throw new Error('NotAllowedError'); video.paused = false; } };
+  const p = new VideoPresenter({ canvas: canvas(), video });
+  t.mock.method(console, 'warn', () => {});
+  p.play();
+  assert.equal(calls, 0, 'nothing to play yet');
+  video.srcObject = { getTracks: () => [] };
+  p.play();
+  await new Promise(r => setImmediate(r));
+  p.play();
+  p.play();
+  assert.equal(calls, 2);
+  p.close();
+  video.paused = true;
+  p.play();
+  assert.equal(calls, 2, 'not after the session');
+});
+
+test('a decoder that fails now and then stays on hardware; failures one after another move it to software', t => {
+  let clock = 0;
+  t.mock.method(performance, 'now', () => clock);
+  const core = new DecoderCore({ kind: 'canvas' }, () => {});
+  t.after(() => core.close());
+  for (let i = 0; i < 10; i++) { clock += 60_000; core._error(new Error('session invalidated')); }
+  assert.equal(core.hwPref, 'no-preference');
+  for (let i = 0; i < 3; i++) { clock += 200; core._error(new Error('decode failed')); }
+  assert.equal(core.hwPref, 'prefer-software');
+});
+
+test('the display you chose is kept while the computer\'s displays sleep', () => {
+  const s = Object.create(Session.prototype);
+  s.monitorId = 'd2';
+  s.monitors = [];
+  s._keepMonitor();
+  assert.equal(s.monitorId, 'd2');
+  s.monitors = [{ id: 'd1', primary: true }, { id: 'd2' }];
+  s._keepMonitor();
+  assert.equal(s.monitorId, 'd2');
+  s.monitors = [{ id: 'd3' }, { id: 'd1', primary: true }];
+  s._keepMonitor();
+  assert.equal(s.monitorId, 'd1', 'unplugged: the main one');
+});
+
+test('the screen may go dark once the session has ended, also when the lock was only being asked for', async t => {
+  const released = [];
+  let grant;
+  const hadDocument = globalThis.document;
+  globalThis.document = { visibilityState: 'visible' };
+  Object.defineProperty(navigator, 'wakeLock', { configurable: true, value: { request: () => new Promise(r => { grant = r; }) } });
+  t.after(() => { globalThis.document = hadDocument; delete navigator.wakeLock; });
+  const lock = name => ({ addEventListener() {}, release: async () => { released.push(name); } });
+  const s = Object.create(Session.prototype);
+  const asked = s._requestWakeLock();
+  grant(lock('first'));
+  await asked;
+  s._ended = true;
+  s._releaseWakeLock();
+  assert.deepEqual(released, ['first']);
+  grant = null;
+  await s._requestWakeLock();
+  assert.equal(grant, null, 'not asked for again');
+  s._ended = false;
+  const late = s._requestWakeLock();
+  s._ended = true;
+  grant(lock('late'));
+  await late;
+  assert.deepEqual(released, ['first', 'late']);
+});
+
+test('a session cancelled just as its computer answered never starts', async () => {
+  const s = Object.create(Session.prototype);
+  s.disposed = true;
+  await s.start(); // (would throw here without the page's elements)
+  assert.equal(s.conn, undefined);
+});

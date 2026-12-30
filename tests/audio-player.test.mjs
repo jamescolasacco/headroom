@@ -379,3 +379,21 @@ test('with the socket in a worker, the packets go from there to the worklet; wit
   assert.deepEqual(nodes[2].port.sent.map(m => m.type), ['config']);
   p.close();
 });
+
+test('sound a call or another app interrupted goes on at a tap or on coming back, unless muted', async () => {
+  const { AudioPlayer } = await import('../web/js/audio/player.js?interrupted');
+  const p = new AudioPlayer();
+  let resumed = 0;
+  p.ctx = { state: 'interrupted', resume: async () => { resumed++; }, close: async () => {} };
+  p.wake();
+  assert.equal(resumed, 0, 'muted');
+  p.enabled = true;
+  p.wake();
+  p.ctx.state = 'suspended';
+  p.wake();
+  p.ctx.state = 'running';
+  p.wake();
+  assert.equal(resumed, 2);
+  p.close();
+  p.wake();
+});

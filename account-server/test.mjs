@@ -12,7 +12,7 @@ import { fileURLToPath } from 'node:url';
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'headroom-accounts-'));
 process.env.DATA_DIR = dir;
 process.env.BREACH_CHECK = 'off'; // no network in tests
-const { createApp, Store, totpCode, passwordProblem, usernameProblem, usernameReserved, usernameSkeleton, suggestUsername } = await import('./server.mjs');
+const { createApp, Store, WsLink, clientIp, totpCode, passwordProblem, usernameProblem, usernameReserved, usernameSkeleton, suggestUsername } = await import('./server.mjs');
 const store = new Store(dir);
 // Email goes to an in-memory inbox.
 const inbox = new Map();
@@ -74,6 +74,24 @@ await test('"send a new code" replaces the code, only while one is waiting, at m
   const before = inbox.get('nobody@example.com')?.length || 0;
   assert.equal((await call('POST', '/api/account/resend', { email: 'nobody@example.com', kind: 'signup' })).status, 200);
   assert.equal((inbox.get('nobody@example.com')?.length || 0), before);
+});
+await test('"send a new code" also works once the last one was guessed at too often, or ran out', async () => {
+  const email = 'retry@example.com';
+  await call('POST', '/api/account/signup', { email, password: PW });
+  const wrong = () => (codeFor(email) === '000000' ? '111111' : '000000');
+  const verify = code => { app.limiter.failures.clear(); return call('POST', '/api/account/verify', { email, code, password: PW }); };
+  const first = codeFor(email);
+  for (let i = 0; i < 4; i++) await verify(wrong());
+  assert.match((await verify(wrong())).body.message, /Too many wrong codes/);
+  assert.equal((await verify(first)).body.error, 'bad-code', 'the right one doesn\'t work anymore either');
+  const before = inbox.get(email).length;
+  app.limiter.failures.clear();
+  await call('POST', '/api/account/resend', { email, kind: 'signup' });
+  assert.equal(inbox.get(email).length, before + 1);
+  assert.notEqual((await verify(wrong())).status, 200);
+  assert.equal((await verify(codeFor(email))).status, 200);
+  store.data.accounts = store.data.accounts.filter(a => a.email !== email); // (the tests below count accounts)
+  store.data.devices = store.data.devices.filter(d => store.data.accounts.some(a => a.id === d.accountId));
 });
 await test('a wrong code is refused', async () => {
   const wrong = codeFor(SAM) === '000000' ? '111111' : '000000';
@@ -407,7 +425,14 @@ function relayUpgrade(p, headers = {}) { // for checking refusals: a plain HTTP 
   });
 }
 const seen = [];
+const bytes = crypto.randomBytes(3_000_000);
 const fakeHost = http.createServer((req, res) => {
+  const dl = /^\/api\/files\/download\?n=(\d+)(&dies)?$/.exec(req.url);
+  if (dl) { // a file of n bytes; `dies`: the computer goes away in the middle of it
+    res.writeHead(200, { 'Content-Length': dl[1] });
+    if (dl[2]) res.write(bytes.subarray(0, dl[1] / 2), () => setTimeout(() => res.destroy(), 100)); else res.end(bytes.subarray(0, dl[1]));
+    return;
+  }
   seen.push({ url: req.url, client: req.headers['x-headroom-client'] });
   let n = 0;
   req.on('data', d => { n += d.length; });
@@ -420,6 +445,8 @@ fakeHost.on('upgrade', (req, socket) => { // a WebSocket that echoes short text 
   seen.push({ url: req.url, client: req.headers['x-headroom-client'], guest: req.headers['x-headroom-guest'], ws: true });
   const accept = crypto.createHash('sha1').update(req.headers['sec-websocket-key'] + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');
   socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
+  const bye = /bye=(\d+)/.exec(req.url);
+  if (bye) { socket.write(bytes.subarray(0, bye[1])); socket.end('THE LAST WORDS'); return; } // the session ends while the viewer is behind
   socket.on('data', buf => {
     if ((buf[0] & 0x0f) !== 1) return;
     const len = buf[1] & 0x7f, mask = buf.subarray(2, 6);
@@ -431,7 +458,9 @@ fakeHost.on('upgrade', (req, socket) => { // a WebSocket that echoes short text 
 await new Promise(r => fakeHost.listen(0, '127.0.0.1', r));
 const wsBase = base.replace('http', 'ws');
 
-function openTunnel(nonce) {
+let tunnelDelay = 0;
+async function openTunnel(nonce) {
+  if (tunnelDelay) await sleep(tunnelDelay);
   const ws = new WebSocket(`${wsBase}/api/relay/tunnel/${nonce}`);
   ws.binaryType = 'arraybuffer';
   const tcp = net.connect(fakeHost.address().port, '127.0.0.1');
@@ -512,6 +541,67 @@ await test('relay: WebSockets go through', async () => {
   assert.equal(seen.at(-1).ws, true);
   assert.equal(seen.at(-1).guest, undefined);
   assert.equal(control.lastOpen.guest, false);
+});
+await test('relay: what a computer sent last isn\'t lost when its connection closes before a slow viewer has read it', async () => {
+  const wire = new (await import('node:events')).EventEmitter();
+  Object.assign(wire, { setNoDelay() {}, pause() {}, resume() {}, destroy() { this.destroyed = true; }, end() {}, write: () => true });
+  const link = new WsLink(wire);
+  const sent = bytes.subarray(0, 100_000);
+  const head = Buffer.alloc(14); // a masked binary message (a zero mask leaves the bytes as they are)
+  head[0] = 0x82; head[1] = 0x80 | 127; head.writeBigUInt64BE(BigInt(sent.length), 2);
+  wire.emit('data', Buffer.concat([head, sent]));
+  wire.emit('close');
+  const got = [];
+  for await (const d of link) got.push(d);
+  assert.ok(Buffer.concat(got).equals(sent));
+  assert.ok(link.destroyed);
+  const idle = new WsLink(wire);
+  wire.emit('close');
+  await sleep(10);
+  assert.ok(idle.destroyed, 'nothing left to read: gone at once');
+});
+/** Reads a request's answer straight from its socket, a little at a time (a phone on a slow link), until it closes. */
+const readSlowly = (p, headers = '') => new Promise(resolve => {
+  const got = [];
+  const s = net.connect({ port: server.address().port, host: '127.0.0.1' }, () => s.write(`GET ${p} HTTP/1.1\r\nHost: x\r\n${headers || 'Connection: close\r\n'}\r\n`));
+  s.on('data', d => { got.push(d); s.pause(); setTimeout(() => s.resume(), d.length / 6000); });
+  s.on('error', () => { });
+  const late = setTimeout(() => s.destroy(), 15_000);
+  s.on('close', () => { clearTimeout(late); resolve(Buffer.concat(got)); });
+});
+await test('relay: downloads arrive whole on a slow link, and a session\'s last words too', async () => {
+  const sizes = Array.from({ length: 16 }, (_, i) => 1_000_000 + i * 131_071);
+  const got = await Promise.all(sizes.map(n => readSlowly(`/r/${control.relayId}/api/files/download?n=${n}`)));
+  assert.deepEqual(got.map(b => b.length - b.indexOf('\r\n\r\n') - 4), sizes);
+  const ws = 'Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: abcdefghijklmnopqrstuw==\r\n';
+  const ends = await Promise.all([1000, 400_000, 1_000_000, 1_500_000, 2_000_000, 2_900_000].map(n => readSlowly(`/r/${control.relayId}/ws?bye=${n}`, ws)));
+  assert.deepEqual(ends.map(b => b.subarray(-14).toString('latin1')), ends.map(() => 'THE LAST WORDS'));
+});
+await test('relay: a computer gone in the middle of a download ends it as broken, not waiting forever', async () => {
+  const r = await fetch(`${base}/r/${control.relayId}/api/files/download?n=1000000&dies`, { signal: AbortSignal.timeout(5000) });
+  await assert.rejects(r.arrayBuffer(), e => e.name !== 'TimeoutError');
+});
+await test('relay: requests given up while the computer was still answering don\'t use up its tunnels', async () => {
+  const before = app.relay.hosts.get(control.relayId).tunnels; // (an earlier test's WebSocket may still be closing)
+  tunnelDelay = 60;
+  await Promise.all(Array.from({ length: 12 }, () => fetch(`${base}/r/${control.relayId}/api/info`, { signal: AbortSignal.timeout(20) }).catch(() => { })));
+  await sleep(600);
+  tunnelDelay = 0;
+  assert.ok(app.relay.hosts.get(control.relayId).tunnels <= before);
+});
+await test('relay: a request with a broken address is answered like any other (it could stop the whole server)', async () => {
+  const r = await getJson(`/r/${control.relayId}/api/info?ticket=a&%zz=1`);
+  assert.equal(r.status, 200);
+  assert.equal(r.body.path, '/api/info?%zz=1');
+});
+await test('behind a proxy, the address is the one the proxy adds, never one the caller claims', () => {
+  const ip = headers => clientIp({ headers, socket: { remoteAddress: '::ffff:127.0.0.1' } }, true);
+  assert.equal(ip({ 'x-forwarded-for': '203.0.113.7' }), '203.0.113.7');
+  assert.equal(ip({ 'x-forwarded-for': '1.1.1.1, 203.0.113.7' }), '203.0.113.7');
+  assert.equal(ip({ 'x-forwarded-for': '1.1.1.1, 203.0.113.7, 172.70.0.1', 'cf-connecting-ip': '203.0.113.7' }), '203.0.113.7', 'Cloudflare, then another proxy');
+  assert.equal(ip({ 'x-forwarded-for': '203.0.113.7', 'cf-connecting-ip': '9.9.9.9' }), '203.0.113.7', 'no Cloudflare: that header is the caller\'s');
+  assert.equal(ip({}), '127.0.0.1');
+  assert.equal(clientIp({ headers: { 'x-forwarded-for': '1.1.1.1' }, socket: { remoteAddress: '10.0.0.5' } }, false), '10.0.0.5');
 });
 await test('relay: unknown and offline devices look the same; the relay ID survives reconnecting', async () => {
   const unknown = control.relayId === '123456789' ? '987654321' : '123456789';

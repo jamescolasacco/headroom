@@ -12,6 +12,7 @@
 // goes away by itself closes it. A tap on Keyboard always ends with a keyboard: a field that kept its focus is focused
 // afresh inside the tap, the only way a phone shows one.
 import { charToCode } from './keymap.js';
+import { KEYBOARD_MIN, keyboardHeight } from './screenarea.js';
 
 // Different invisible characters before and after the caret, so the diff can tell a Backspace
 // (left side shrinks) from a forward Delete (right side shrinks).
@@ -19,8 +20,6 @@ const ZWSP = '​', WJ = '⁠'; // zero-width space, word joiner
 const LEFT = ZWSP.repeat(12);
 const RIGHT = WJ.repeat(12);
 const STRIP = /[​⁠]/g;
-// An on-screen keyboard covers at least this much of the page (a hardware keyboard's bar alone is about 45-70 px).
-const KEYBOARD_MIN = 100;
 // A keyboard gone this long after the visible area last changed is gone, not resizing, turning with the phone (iOS
 // reports no keyboard, even a negative height, while it turns) or changing layouts.
 const GONE_MS = 700;
@@ -97,14 +96,10 @@ export class SoftKeyboard extends EventTarget {
   }
 
   /**
-   * How much of the page's bottom an on-screen keyboard covers now (0: none): the page keeps its height (innerHeight)
-   * and only what shows of it (the visual viewport) ends above the keyboard. (A browser that shrinks the page itself
-   * for the keyboard shows 0 here: typing then opens and closes only from Keyboard and Hide keyboard.)
+   * How much of the page an on-screen keyboard covers now (0: none). (A browser that shrinks the page itself for the
+   * keyboard shows 0 here: typing then opens and closes only from Keyboard and Hide keyboard.)
    */
-  covered() {
-    const vv = window.visualViewport;
-    return vv ? Math.max(0, Math.round((window.innerHeight || 0) - vv.offsetTop - vv.height)) : 0;
-  }
+  covered() { return keyboardHeight(); }
 
   /**
    * The visible area changed (the session calls this before it lays itself out): a keyboard that came up by itself

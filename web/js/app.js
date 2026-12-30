@@ -1,7 +1,7 @@
 // Headroom web client — entry point. Signed out: "Got a code?" and sign in / create account. Signed in: your
 // devices (every device that has signed in with Headroom Server) and your Account page. Then sessions.
 import { Session } from './session.js';
-import { h, svg, dialog, confirmAction, toast, announce, field, busy, nextId, plural, trackWindowFront, trackInput } from './ui/dom.js';
+import { h, svg, dialog, confirmAction, toast, announce, field, busy, focusForm, nextId, plural, trackWindowFront, trackInput } from './ui/dom.js';
 import { avatar, accountPerson, personLabel, usernameProblem, normalizeUsername, typedNameProblem, USERNAME_MAX } from './ui/people.js';
 import { I } from './ui/icons.js';
 import { lightOf } from './ui/light.js';
@@ -48,11 +48,21 @@ async function main() {
   const idleRefresh = () => { if (!session && document.visibilityState === 'visible') refreshAccount(); };
   setInterval(idleRefresh, 20000);
   document.addEventListener('visibilitychange', idleRefresh);
+  // Signed out, or in, in another tab: this one shows it too.
+  addEventListener('storage', async e => {
+    const here = () => !!Account.loadAccount() !== $('signed-in').hidden;
+    if (!Account.isAccountEvent(e) || here()) return;
+    await quiet();
+    if (session || here() || choosingName()) return;
+    rebuildSignIn();
+    renderHome();
+    refreshAccount();
+  });
 
   await findingServer;
   findingServer = null;
   applyInfo();
-  if (info === undefined) Account.serverInfo(server).then(i => { info = i; applyInfo(); });
+  if (info === undefined) askInfo();
   if (session) return;
   // A guest link: https://<server>/#code=123456789
   if (hash.get('code')) { codeFlow(hash.get('code')); return; }
@@ -80,6 +90,33 @@ async function findServer() {
   info = await Account.serverInfo(server);
 }
 
+/** The service's details, asked for until it answers: the app may have opened with the network down. */
+let asking = null;
+function askInfo() {
+  return asking ||= (async () => {
+    for (let wait = 1000; ; wait = Math.min(5000, wait * 2)) {
+      info = await Account.serverInfo(server);
+      if (info !== undefined) break;
+      await new Promise(r => setTimeout(r, wait));
+    }
+    asking = null;
+    applyInfo();
+  })();
+}
+
+// Before a redraw nobody asked for. Not under a screen shrinking into its tile: redrawing replaces the tiles, and a
+// transition whose screen is gone ends on the spot (morph). Nor under a finger: the tile it's on would be gone before
+// its click.
+let pressedAt = 0;
+addEventListener('pointerdown', () => { pressedAt = performance.now(); }, true);
+for (const up of ['pointerup', 'pointercancel']) addEventListener(up, () => setTimeout(() => { pressedAt = 0; }, 50), true);
+async function quiet() {
+  await morphing;
+  while (pressedAt && performance.now() - pressedAt < 3000) await new Promise(r => setTimeout(r, 50));
+}
+/** The last step of making an account is showing ("Choose a username"): it's signed in already, but not done. */
+const choosingName = () => !$('signed-out').hidden && !!$('signin-slot').querySelector('.username-step');
+
 let identityAt = 0; // when this sign-in last asked who it is (username, picture)
 async function refreshAccount() {
   const acct = Account.loadAccount();
@@ -91,15 +128,14 @@ async function refreshAccount() {
   if (a === undefined) return; // signed out (or in again) here meanwhile
   if (!a) {
     signedOutNotice = 'You were signed out: from another device, or because your password changed.';
-    await morphing;
+    await quiet();
     if (!session) { rebuildSignIn(); renderHome(); }
     return;
   }
-  // Something changed (a computer checks in every 20 s: when it was last seen). Not under a screen shrinking into its
-  // tile: redrawing replaces the tiles, and a transition whose screen is gone ends on the spot (morph).
+  // Something changed (a computer checks in every 20 s: when it was last seen).
   if (snapshot() === before) return;
-  await morphing;
-  if (!session) renderHome();
+  await quiet();
+  if (!session && !choosingName()) renderHome();
 }
 const snapshot = () => {
   const a = Account.loadAccount();
@@ -123,6 +159,7 @@ function watchForUpdates() {
 // ---------------------------------------------------------------------------------------------- home
 
 function renderHome() {
+  if (session) return; // it has the screen; leaving it draws this (onExit)
   $('viewer').hidden = true;
   $('home').hidden = false;
   const acct = Account.loadAccount();
@@ -403,7 +440,8 @@ function connect(host, face = null) {
       refreshAccount();
       // Back where you were: on the device you left, or on the code box.
       const card = host.computerId && $('host-list').querySelector(`.host[data-id="${CSS.escape(host.id)}"] .host-main`);
-      (card || (Account.loadAccount() ? $('devices-heading') : document.querySelector('#code-slot input')))?.focus({ preventScroll: true });
+      const back = card || (Account.loadAccount() && $('devices-heading'));
+      if (back) back.focus({ preventScroll: true }); else focusForm($('code-slot'));
     },
     onUnauthorized: () => refreshAccount(),
   });
@@ -554,10 +592,12 @@ async function codeFlow(code = '') {
 /** Cloudflare Turnstile (when the server uses it) on the forms that send email. */
 let turnstileScript = null;
 function humanCheck() {
-  const sitekey = info?.turnstile;
-  const el = h('div', { class: 'turnstile', hidden: !sitekey });
+  const el = h('div', { class: 'turnstile', hidden: true });
   let id = null, token = '';
-  if (sitekey) {
+  const draw = () => {
+    const sitekey = info?.turnstile;
+    if (!sitekey) return;
+    el.hidden = false;
     turnstileScript ||= new Promise((resolve, reject) => {
       const s = document.createElement('script');
       s.src = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
@@ -572,12 +612,16 @@ function humanCheck() {
         callback: tk => { token = tk; }, 'expired-callback': () => { token = ''; }, 'error-callback': () => { token = ''; },
       });
     }).catch(e => { el.textContent = e.message; });
-  }
+  };
+  // (Not known yet whether this server wants one: the check shows as soon as it says so.)
+  if (info === undefined) askInfo().then(() => { if (el.isConnected) draw(); }); else draw();
   return {
     el,
     /** The check's token (single use), waiting a little for it to finish. */
     async token() {
-      if (!sitekey) return '';
+      if (info === undefined) await Promise.race([askInfo(), new Promise(r => setTimeout(r, 10_000))]);
+      if (info === undefined) throw new Error('Can\'t reach Headroom right now. Check your connection.');
+      if (!info?.turnstile) return '';
       for (let i = 0; i < 40 && !token; i++) await new Promise(r => setTimeout(r, 250));
       if (!token) throw new Error('Complete the check above the button, then try again.');
       const t = token;
@@ -696,6 +740,7 @@ function signUpStep(show, { email = '' } = {}) {
     if (!restore) return;
     try {
       await Account.signUp(server, { email: em, password: pass.value, turnstile: await check.token() });
+      if (!form.isConnected) return; // back to signing in meanwhile
       show(codeStep, {
         email: em, kind: 'signup', title: 'Check your email', what: 'to finish creating your account', button: 'Create account',
         // The account exists now, with a username picked from the email: next, choose your own (or keep that one).
@@ -732,6 +777,7 @@ function forgotStep(show, { email = '' } = {}) {
     if (!restore) return;
     try {
       await Account.forgotPassword(server, { email: em, turnstile: await check.token() });
+      if (!form.isConnected) return; // back to signing in meanwhile
       const pass = h('input', { type: 'password', name: 'new-password', autocomplete: 'new-password' });
       const passF = field('New password', pass, { hint: PASSWORD_HINT }), againF = confirmField(pass, 'Confirm new password');
       show(codeStep, {
@@ -772,7 +818,7 @@ function usernameStep() {
   const input = usernameInput(a?.username || '');
   const f = field('Username', input);
   const submit = h('button', { type: 'submit', class: 'primary wide' }, 'Continue');
-  const form = h('form', { novalidate: true }, h('h2', {}, 'Choose a username'), ...f.nodes, err, submit);
+  const form = h('form', { novalidate: true, class: 'username-step' }, h('h2', {}, 'Choose a username'), ...f.nodes, err, submit);
   form.addEventListener('submit', async e => {
     e.preventDefault();
     err.textContent = '';
@@ -805,7 +851,7 @@ function codeStep(show, { email, kind, title, what, button, extra, run, back }) 
   const submit = h('button', { type: 'submit', class: 'primary wide' }, button);
   const status = h('p', { class: 'muted small', role: 'status' });
   const resend = h('button', { type: 'button', class: 'link' }, 'Send a new code');
-  let wait = 0, timer = 0;
+  let wait = 0, timer = 0, resends = 0;
   const cooldown = secs => {
     wait = secs;
     clearInterval(timer);
@@ -820,8 +866,12 @@ function codeStep(show, { email, kind, title, what, button, extra, run, back }) 
   cooldown(30);
   resend.onclick = async () => {
     if (wait > 0) return;
+    // The server sends 3 more at most, and never says whether it did (that would tell who has an account).
+    if (resends >= 3) { status.textContent = ''; err.textContent = 'No more codes for this try. Choose "Change email" to start again.'; return; }
     try {
       await Account.resendCode(server, { email, kind });
+      resends++;
+      err.textContent = '';
       status.textContent = 'We sent a new code. The old one no longer works.';
       cooldown(60);
     } catch (ex) { err.textContent = errorText(ex); }
@@ -853,6 +903,7 @@ function codeStep(show, { email, kind, title, what, button, extra, run, back }) 
 async function signedIn() {
   rebuildSignIn();
   await refreshAccount();
+  if (session) return; // a guest session started meanwhile
   renderHome();
   const a = Account.loadAccount();
   const n = Account.accountHosts().length;
@@ -927,10 +978,22 @@ function accountPage() {
               run: () => Account.removeDevice(a, d.id),
             }).then(ok => { if (!ok) return; toast(`Signed out ${d.name}`); load(); }),
           }, 'Sign out'))));
-        drawTasks();
+        refreshTasks();
       } catch (e) {
         if (e.status === 401) { done(); Account.forget(); renderHome(); return; }
         loadErr.textContent = errorText(e);
+      }
+    };
+
+    const taskValues = () => ({ username: a.username, password: a.passwordWeak ? 'Needs changing' : 'Change', totp: totpOn ? 'On' : 'Off', email: a.email });
+    /** The lists loaded (again): the rows say what's true now, but a form that's open stays, with what's typed in it. */
+    const refreshTasks = () => {
+      const typing = tasks.querySelector('.task-panel:not([hidden]) input');
+      // (Whether changing the username asks for the password is something only the server knew.)
+      if (!typing || (openTask === 'username' && a.usernameNeedsPassword !== !!tasks.querySelector('#task-username [type=password]'))) { drawTasks(); return; }
+      for (const [id, value] of Object.entries(taskValues())) {
+        const el = tasks.querySelector(`[aria-controls="task-${id}"] .task-value`);
+        if (el) el.textContent = value || '';
       }
     };
 
@@ -954,11 +1017,12 @@ function accountPage() {
         if (openTask === id) panel.append(...panels[id]().filter(Boolean));
         return [btn, panel];
       };
+      const values = taskValues();
       tasks.replaceChildren(
-        ...(a.username ? row('username', 'Username', a.username) : []),
-        ...row('password', 'Password', a.passwordWeak ? 'Needs changing' : 'Change', { attention: a.passwordWeak }),
-        ...row('totp', 'Two-factor sign-in', totpOn ? 'On' : 'Off'),
-        ...row('email', 'Email', a.email),
+        ...(a.username ? row('username', 'Username', values.username) : []),
+        ...row('password', 'Password', values.password, { attention: a.passwordWeak }),
+        ...row('totp', 'Two-factor sign-in', values.totp),
+        ...row('email', 'Email', values.email),
         ...row('delete', 'Delete account', '', { danger: true }));
     }
     // A task's result stays in its panel when the panels redraw (the lists reload after a change).
@@ -1025,7 +1089,9 @@ function accountPage() {
           cur.value = nw.value = againF.input.value = '';
           Account.updateAccount({ passwordWeak: false });
           a.passwordWeak = false;
-          status.textContent = results.password = r.signedOut ? plural(r.signedOut, 'Password changed. Signed out 1 other browser.', `Password changed. Signed out ${r.signedOut} other browsers.`) : 'Password changed.';
+          results.password = r.signedOut ? plural(r.signedOut, 'Password changed. Signed out 1 other browser.', `Password changed. Signed out ${r.signedOut} other browsers.`) : 'Password changed.';
+          drawTasks();
+          announce(results.password);
           load();
         } catch (ex) {
           const b = ex.body || {};
@@ -1186,7 +1252,7 @@ function accountPage() {
       h('h3', { class: 'sub-h' }, 'Where you\'re signed in'), signins,
       h('h3', { class: 'sub-h' }, 'Settings'), tasks,
       h('div', { class: 'actions' },
-        h('button', { type: 'button', onclick: async () => { done(); await Account.signOut(); signedOutNotice = 'Signed out.'; rebuildSignIn(); renderHome(); $('signin-slot').querySelector('input')?.focus(); } }, 'Sign out'))));
+        h('button', { type: 'button', onclick: () => { done(); Account.signOut(); /* gone here at once; the server hears of it meanwhile */ signedOutNotice = 'Signed out.'; rebuildSignIn(); renderHome(); focusForm($('signin-slot')); } }, 'Sign out'))));
     if (a.passwordWeak) openTask = 'password';
     drawTasks();
     load();

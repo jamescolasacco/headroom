@@ -23,7 +23,7 @@ The account server (`account-server/server.mjs`, Node.js 20+, no dependencies) i
   two-factor sign-in, change email (code to the new address, notice to the old one), delete account, sign out.
   Removing, signing out and deleting ask first in their own dialog.
 
-Codes are 6 random digits, work for 15 minutes, and allow 5 tries; sending is limited per address and per
+Codes are 6 random digits, work for 15 minutes, and allow 5 tries ("Send a new code" replaces one for an hour, up to 3 times); sending is limited per address and per
 recipient so nobody can be flooded with emails.
 
 ## Usernames

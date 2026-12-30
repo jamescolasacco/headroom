@@ -260,8 +260,13 @@ export class DecoderCore {
     this.stats.errors++;
     const name = e?.name || '';
     this.post({ type: 'log', level: 'error', msg: `decoder error: ${name} ${e?.message || e}` });
-    // QuotaExceededError = reclaimed by the browser: just recreate. Repeated real errors: try software.
-    if (name !== 'QuotaExceededError' && this.stats.errors > 3 && this.hwPref !== 'prefer-software') this.hwPref = 'prefer-software';
+    // QuotaExceededError = reclaimed by the browser: just recreate. Real errors one after another: try software. (One
+    // now and then, say each time another app was in front, isn't a decoder that can't.)
+    if (name !== 'QuotaExceededError') {
+      const now = performance.now();
+      this.errorsAt = [...(this.errorsAt || []).filter(t => now - t < 20_000), now];
+      if (this.errorsAt.length > 3) this.hwPref = 'prefer-software';
+    }
     // Recreate on the next tick so we're not inside the decoder's error callback.
     clearTimeout(this.retryTimer);
     const decoder = this.decoder;

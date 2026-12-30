@@ -38,7 +38,7 @@ export class Toolbar {
     // Uploads under way (one batch after another) stop with the session: left, or ended from the other side.
     this._uploads = new Set();
     this._uploadQueue = Promise.resolve();
-    session.life.signal.addEventListener('abort', () => this.cancelUploads(), { once: true });
+    session.life.signal.addEventListener('abort', () => { this.cancelUploads(); this._picker?.remove(); }, { once: true });
     session.conn?.addEventListener('fatal', () => this.cancelUploads(), options);
     this.refresh();
   }
@@ -167,7 +167,7 @@ export class Toolbar {
     if (!this.collapsed && this.narrow() !== this._compact) this.refresh();
     const viewer = this.s.viewport?.viewer;
     if (!viewer) return 0;
-    const typing = !!this.s.softkbd?.open;
+    const typing = !!this.s.softkbd?.open || !!this.s.area?.keyboard; // (or the keyboard types into a sheet)
     const bottom = typing || this.collapsed ? 0 : viewer.clientHeight - this.el.offsetTop + 6;
     const cramped = bottom > 0 && viewer.clientHeight - top - Math.max(bottom, keys) < 120;
     const away = typing || cramped;
@@ -232,6 +232,20 @@ export class Toolbar {
     });
   }
 
+  /** The connection dropped: an open sheet closes, but what was typed in it is there when it's opened again. */
+  dropSheet() {
+    const field = this._sheetLabel && document.querySelector('#sheet textarea:not([readonly])');
+    if (field?.value) this._draft = { sheet: this._sheetLabel, text: field.value };
+    closeSheet();
+  }
+
+  _takeDraft(sheet) {
+    if (this._draft?.sheet !== sheet) return '';
+    const { text } = this._draft;
+    this._draft = null;
+    return text;
+  }
+
   // ------------------------------------------------------------------ displays
   displaysSheet() {
     const s = this.s;
@@ -267,7 +281,7 @@ export class Toolbar {
           b('Close app', 'altf4', 'Alt+F4'), b('Esc', 'esc'), b('Ctrl+Esc', 'ctrlesc')));
       }
       el.append(h('h3', {}, 'Type text'));
-      const ta = h('textarea', { class: 'local-input', 'aria-label': 'Text to type on the remote computer', placeholder: 'Text to type' });
+      const ta = h('textarea', { class: 'local-input', 'aria-label': 'Text to type on the remote computer', placeholder: 'Text to type' }, this._takeDraft('Shortcuts'));
       el.append(h('div', { class: 'row' }, ta, h('div', { style: { display: 'flex', gap: '8px', marginTop: '8px' } },
         h('button', { type: 'button', class: 'primary', onclick: () => { s.typeText(ta.value); closeSheet(); } }, 'Type it'))));
       if (!isTouchPrimary) {
@@ -301,7 +315,7 @@ export class Toolbar {
       const onRemote = e => { remote.value = e.detail; };
       s.clipboard.addEventListener('remote', onRemote, { signal });
       el.append(h('h3', {}, 'Send to remote'));
-      const local = h('textarea', { class: 'local-input', 'aria-label': 'Text to send to the remote clipboard', placeholder: 'Paste or type here…' });
+      const local = h('textarea', { class: 'local-input', 'aria-label': 'Text to send to the remote clipboard', placeholder: 'Paste or type here…' }, this._takeDraft('Clipboard'));
       el.append(h('div', { class: 'row' }, local, h('div', { style: { display: 'flex', gap: '8px', marginTop: '8px', flexWrap: 'wrap' } },
         h('button', { type: 'button', class: 'primary', onclick: () => toast(sent[s.clipboard.pushLocal(local.value, { force: true })]) }, 'Set remote clipboard'),
         h('button', { type: 'button', onclick: () => { s.typeText(local.value); closeSheet(); } }, 'Type it'),
@@ -368,22 +382,30 @@ export class Toolbar {
         loading = null;
         if (this._filesView === view) this._filesView = null;
       });
-      const input = h('input', { type: 'file', multiple: true, hidden: true });
-      let destination;
-      upload = h('button', { type: 'button', class: 'tb', 'aria-label': 'Upload', onclick: () => {
-        destination = state.path;
-        input.click();
-      } }, svg(I.upload), h('span', {}, 'Upload'));
-      input.addEventListener('change', () => { this.uploadFiles([...input.files], destination); input.value = ''; }, { signal });
+      upload = h('button', { type: 'button', class: 'tb', 'aria-label': 'Upload', onclick: () => this._pickFiles(state.path) },
+        svg(I.upload), h('span', {}, 'Upload'));
       el.append(h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between' } },
         h('h3', {}, 'Files on ' + s.host.name),
-        upload), input);
+        upload));
       pathEl = h('div', { class: 'files-path' });
       listEl = h('div');
       this.progressEl = h('div', { class: 'progress', hidden: true }, h('div'));
       el.append(pathEl, this.progressEl, listEl);
       load(path);
     });
+  }
+
+  /**
+   * The browser's file picker, for uploads to `dir`. It isn't the sheet's: while you pick on a phone this page can
+   * sleep, the connection drop and the sheet close, and what you pick must still go.
+   */
+  _pickFiles(dir) {
+    this._picker?.remove();
+    const input = this._picker = h('input', { type: 'file', multiple: true, hidden: true });
+    input.addEventListener('click', e => e.stopPropagation());
+    input.addEventListener('change', () => { input.remove(); this.uploadFiles([...input.files], dir); }, { signal: this.s.life.signal });
+    document.getElementById('viewer').append(input);
+    input.click();
   }
 
   download(entry) {
