@@ -85,6 +85,7 @@ public sealed class AudioService
     private Timer? _clock;                      // a viewer with priority listens: silence while the device is quiet
     private string? _deviceId;
     private volatile bool _restartPending;
+    private string? _trouble;                   // why there's no capture, said once while it stays the same
     // Test music (under _frameGate, its timer under _gate).
     private Timer? _musicTimer;
     private TestMusic? _music;
@@ -143,6 +144,7 @@ public sealed class AudioService
             _recorder.DataAvailable += OnData;
             _recorder.RecordingStopped += OnStopped;
             _deviceId = _recorder.DeviceId;
+            _restartPending = false;
             lock (_frameGate)
             {
                 _framer.Reset();
@@ -150,14 +152,18 @@ public sealed class AudioService
             }
             _recorder.StartRecording();
             Log.Info("audio", $"loopback capture started on '{_recorder.DeviceFriendlyName}' ({_recorder.WaveFormat})");
-            // Follow default-device changes (headphones plugged in, etc.).
-            _watchdog ??= new Timer(_ => CheckDevice(), null, 2000, 2000);
+            _trouble = null;
         }
         catch (Exception ex)
         {
-            Log.Warn("audio", $"audio capture unavailable: {ex.Message}");
+            if (_trouble != ex.Message) Log.Warn("audio", $"audio capture unavailable: {ex.Message}");
+            _trouble = ex.Message;
             StopLocked();
+            _restartPending = true;
         }
+        // Follow default-device changes (headphones plugged in, etc.), and try again while there's no capture: a device
+        // that isn't ready yet, or that another app has to itself, comes back.
+        _watchdog ??= new Timer(_ => CheckDevice(), null, 2000, 2000);
     }
 
     private void StopLocked()
@@ -228,8 +234,7 @@ public sealed class AudioService
                 lock (_gate)
                 {
                     if (_packets.Count == 0) return;
-                    _restartPending = false;
-                    Log.Info("audio", "default output device changed; restarting capture");
+                    if (_recorder != null) Log.Info("audio", _restartPending ? "restarting capture" : "default output device changed; restarting capture");
                     StopLocked();
                     StartLocked();
                     SyncClockLocked();

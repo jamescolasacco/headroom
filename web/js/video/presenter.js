@@ -42,8 +42,8 @@ export class VideoPresenter extends EventTarget {
         const { track } = await this._workerReply({ type: 'init', mode: 'vtg' }, 'track');
         if (this.closed) { track?.stop(); return; }
         this.video.srcObject = new MediaStream([track]);
-        this.video.play().catch(err => console.warn('[video] play() rejected', err));
         mode = 'vtg';
+        this.play();
       } else if (caps.decoder && canvas) {
         const off = this.canvas.transferControlToOffscreen();
         this.worker.postMessage({ type: 'init', mode: 'canvas', canvas: off }, [off]);
@@ -65,10 +65,20 @@ export class VideoPresenter extends EventTarget {
       this.worker.onmessage = e => this._onWorker(e.data);
     }
     this.mode = mode;
+    if (this.watching) this.setWatch(true); // asked for before the decoder was there
     this.canvas.hidden = mode === 'vtg';
     this.video.hidden = mode !== 'vtg';
     console.info(`[video] render path: ${mode}`);
     this.emit('mode', { mode });
+  }
+
+  /**
+   * Starts the <video> if it isn't playing. An iPhone in Low Power Mode refuses unless there was a tap just before (a
+   * computer that took a while to answer), and can pause it later: tried again at every tap and when the page is back.
+   */
+  play() {
+    if (this.closed || !this.video.srcObject || !this.video.paused) return;
+    this.video.play().catch(err => console.warn('[video] play() rejected', err));
   }
 
   async _workerReply(request, replyType) {
@@ -103,6 +113,10 @@ export class VideoPresenter extends EventTarget {
       case 'need-keyframe':
         this.emit('need-keyframe', m);
         break;
+      case 'watch': // the watch clock's numbers and offset (watch-clock.js), about 4 times a second
+        this.watchState = m.on ? m : null;
+        this.emit('watch', m);
+        break;
       case 'log':
         (m.level === 'error' ? console.error : console.warn)('[video]', m.msg);
         if (m.level === 'error') this.emit('error', m);
@@ -136,9 +150,27 @@ export class VideoPresenter extends EventTarget {
   frame(f) {
     if (!f.data) return; // routed: already with the video worker
     // Timestamps only need to be monotonic for the decoder: use the host capture clock (µs).
-    const msg = { type: 'chunk', epoch: f.epoch, frameId: f.frameId, key: f.key, data: f.data.buffer, ts: f.captureUs };
+    const msg = { type: 'chunk', epoch: f.epoch, frameId: f.frameId, key: f.key, refine: f.refine, at: f.at, data: f.data.buffer, ts: f.captureUs };
     if (this.worker) this.worker.postMessage(msg, [msg.data]);
     else this.core?.decode(msg);
+  }
+
+  /**
+   * A watch stream (docs/PROTOCOL.md section 7): pictures play on the watch clock, in sync with the sound, instead of
+   * as soon as they arrive. Off: back to live at once.
+   */
+  setWatch(on) {
+    this.watching = !!on;
+    if (!on) this.watchState = null;
+    if (this.worker) this.worker.postMessage({ type: 'watch', on: !!on });
+    else this.core?.setWatch(on);
+  }
+
+  /** What the speaker plays now (audio/player.js 'clock'): the picture follows it. Null: no sound to follow. */
+  setAudioClock(clock) {
+    if (!this.watching) return;
+    if (this.worker) this.worker.postMessage({ type: 'audio-clock', clock });
+    else this.core?.setAudioClock(clock);
   }
 
   /** Displayed frames per second over the last second. */

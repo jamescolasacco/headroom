@@ -79,6 +79,10 @@ public final class VideoPipeline {
     private static let refinement = Refinement.current
     private static let maxH264Dimension = 4096
     private static let maxEncoderInFlight = 2
+    /// An encoder that has owed an answer for this long won't give one: a new one takes over.
+    private static let encoderSilentMs: Int64 = 2000
+    /// So does one that failed this many frames in a row.
+    private static let encoderFailures = 3
 
     private weak var sink: VideoSink?
     private var thread: Thread?
@@ -104,6 +108,11 @@ public final class VideoPipeline {
     private var bitstream = H264Bitstream()
     private var configSentForEpoch = -1
     private var frameId: UInt32 = 0
+    private var lastCaptureUs: Int64 = 0 // the last frame's time (encodeOne: they only go forward), or the source's start
+    private var droppedPicture = false // the encoder left out a new picture, or a keyframe asked for
+    private var droppedCount = 0
+    private var asked: [Int64: (key: Bool, refinement: Bool)] = [:] // frames in the encoder, by capture time
+    private var lastEncodedVersion: Int64 = -1 // the picture last encoded (a frame's time is its capture only once)
     private var lastEncodeMsValue = 0.0
     private var encoderNameValue: String?
     // Sharpening passes of the still picture now on screen (`stillSeq` counts new pictures): how many came out tiny
@@ -208,7 +217,18 @@ public final class VideoPipeline {
             let pending = pendingBitrate
             pendingBitrate = 0
             let tiny = tinyPasses, tinyAt = lastTinyAtMs
+            if droppedPicture { droppedPicture = false; lastVersion = -1 } // it never went out: the newest goes in its place
             stateLock.unlock()
+            if let enc = encoder, enc.silentMs > Self.encoderSilentMs {
+                Log.warn("pipeline", "the encoder hasn't answered for \(enc.silentMs) ms; starting a new one")
+                tearDownEncoder(stuck: true)
+                lastVersion = -1
+            } else if let enc = encoder, enc.failedInARow >= Self.encoderFailures {
+                Log.warn("pipeline", "the encoder failed \(enc.failedInARow) frames in a row; starting a new one")
+                tearDownEncoder(stuck: true)
+                lastVersion = -1
+                encoderRetryAtMs = Clock.nowMs + 500 // (not a new one for every few frames, should it fail too)
+            }
             if pending > 0 { targetKbps = pending; applyBitrate() }
             // A pass that comes out tiny: nothing left to sharpen, or the encoder had spent its budget for the moment
             // (right after a scroll or a whole new screen). Passes a while later tell which: three tiny, it's done.
@@ -267,6 +287,8 @@ public final class VideoPipeline {
             }
         }
         tearDownEncoder()
+        stateLock.lock(); let left = droppedCount; stateLock.unlock()
+        Log.info("pipeline", "stream \(settings.monitor.id) ended: \(framesEncoded) pictures encoded\(left > 0 ? ", \(left) left out by the encoder" : "")")
         detachSource()
     }
 
@@ -330,6 +352,9 @@ public final class VideoPipeline {
         signal = sig
         stateLock.unlock()
         lastStatus = .starting
+        // A shared capture's picture may be older than this stream: its frames' times start from now.
+        lastCaptureUs = max(lastCaptureUs, Clock.nowUs)
+        lastEncodedVersion = -1
     }
 
     private func detachSource() {
@@ -367,6 +392,7 @@ public final class VideoPipeline {
                                                             preference: settings.encoderPreference)) { [weak self] p in
                 self?.onEncoded(p, epoch: epoch)
             }
+            enc.onDropped = { [weak self] in self?.onDropped($0, epoch: epoch) }
             encoder = enc
             boost = 1
             stateLock.lock(); encoderNameValue = enc.name; stateLock.unlock()
@@ -392,21 +418,44 @@ public final class VideoPipeline {
     /// Encodes the newest picture: a sharpening pass (`sharpen`) only if it's still the one last sent
     /// (`stillVersion`); one that changed meanwhile goes out as the new picture it is.
     private func encodeOne(_ src: CaptureSource, key: Bool, sharpen: Bool, stillVersion: Int64) -> (version: Int64, refinement: Bool)? {
-        guard let enc = encoder, enc.inFlight < Self.maxEncoderInFlight, let newest = src.latestAndVersion else { return nil }
-        let (pb, version) = newest
+        guard let enc = encoder, enc.inFlight < Self.maxEncoderInFlight, let newest = src.latestFrame else { return nil }
+        let (pb, version, capturedUs) = newest
         let refinement = sharpen && version == stillVersion
-        let us = Clock.nowUs
+        // A picture new since the last frame carries the time the screen first looked like it (the time its sound has: a
+        // watch stream plays the two together). The same picture again (a sharpening pass, or a keyframe of a still
+        // screen) is the screen as it looks now: now. Never earlier than the last frame or this source's start (a still
+        // screen's picture can be minutes old), so a stream's first frame isn't "late" and dropped for it.
+        let now = Clock.nowUs
+        let us = max(lastCaptureUs + 1, refinement || version == lastEncodedVersion ? now : min(now, capturedUs))
+        lastCaptureUs = us
+        lastEncodedVersion = version
         stateLock.lock()
         if refinement { passSeq[us] = stillSeq } else { stillSeq += 1; tinyPasses = 0; passSeq.removeAll() }
+        asked[us] = (key, refinement)
         stateLock.unlock()
-        guard enc.encode(pb, captureUs: us, forceKeyFrame: key, refinement: refinement) else { return nil }
+        guard enc.encode(pb, captureUs: us, forceKeyFrame: key, refinement: refinement) else {
+            stateLock.lock(); asked[us] = nil; stateLock.unlock()
+            return nil
+        }
         framesEncoded += 1
         return (version, refinement)
+    }
+
+    /// The encoder left a frame out (VideoToolbox's callback thread). A sharpening pass doesn't matter; a new picture
+    /// would be missing until the next change, and a keyframe someone waits for would never come.
+    private func onDropped(_ captureUs: Int64, epoch: Int) {
+        stateLock.lock()
+        guard epoch == epochValue, let was = asked.removeValue(forKey: captureUs) else { stateLock.unlock(); return }
+        droppedCount += 1
+        if was.key { keyframeRequestedFlag = true }
+        if was.key || !was.refinement { droppedPicture = true }
+        stateLock.unlock()
     }
 
     /// Encoder output (VideoToolbox's callback thread).
     private func onEncoded(_ p: EncodedPacket, epoch: Int) {
         stateLock.lock()
+        asked[p.captureUs] = nil
         guard epoch == epochValue, let processed = bitstream.process(p.sample) else { stateLock.unlock(); return }
         lastEncodeMsValue = p.encodeMs
         var config: VideoStreamConfig?
@@ -442,10 +491,11 @@ public final class VideoPipeline {
         sink?.onVideoFrame(frame)
     }
 
-    private func tearDownEncoder() {
-        encoder?.invalidate()
+    private func tearDownEncoder(stuck: Bool = false) {
+        encoder?.invalidate(stuck: stuck)
         encoder = nil
         builtGeneration = -1
+        stateLock.lock(); asked.removeAll(); stateLock.unlock()
     }
 
     public func dispose() {

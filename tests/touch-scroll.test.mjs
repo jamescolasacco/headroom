@@ -197,3 +197,56 @@ test('watching only preserves the host cursor while panning or zooming the pictu
     assert.deepEqual(f.sent, []);
   }
 });
+
+/** A 150 px swipe up over 100 ms whose events the page handles `late` ms after the fingers, `per` reports at a time. */
+function lateSwipe(f, { late = 0, per = 1, steps = 12, dy = -150, hold = 0 } = {}) {
+  const start = f.clock.now, at = t => { f.state.at = t; };
+  const events = [[start, () => { f.down(1, X - 40, Y); f.down(2, X + 40, Y); }]];
+  for (let i = 1; i <= steps; i++) events.push([start + hold + i * 8, () => { f.move(1, X - 40, Y + dy * i / steps); f.move(2, X + 40, Y + dy * i / steps); }]);
+  events.push([start + hold + steps * 8, () => { f.up(1); f.up(2); }]);
+  for (let i = 0; i < events.length; i += per) {
+    const batch = events.slice(i, i + per);
+    f.advance(Math.max(0, batch.at(-1)[0] + late - f.clock.now));
+    for (const [t, run] of batch) { at(t); run(); }
+  }
+  at(undefined);
+}
+
+test('the same swipe has the same momentum however late or bunched up a busy page handles it', t => {
+  const run = opts => { const f = touchFixture(t); lateSwipe(f, opts); f.advance(2500); return f.host().wheel.y; };
+  const prompt = run();
+  assert.ok(prompt < -900, `the finger's travel and momentum (${prompt})`);
+  for (const opts of [{ late: 120 }, { late: 40, per: 4 }, { late: 90, per: 7 }, { per: 14 }, { late: 300, per: 14 }]) {
+    const y = run(opts);
+    assert.ok(Math.abs(y - prompt) < Math.abs(prompt) * 0.12, `${JSON.stringify(opts)}: ${y} against ${prompt}`);
+  }
+});
+
+test('a very short flick still has momentum, also after the fingers rested; one that stopped before the lift has none', t => {
+  for (const hold of [0, 400]) {
+    const f = touchFixture(t);
+    lateSwipe(f, { steps: 2, dy: -24, hold });
+    const lifted = f.sent.length;
+    f.advance(2000);
+    assert.ok(f.sent.length > lifted + 5, `goes on after a flick of 16 ms (rested ${hold} ms)`);
+  }
+  const f = touchFixture(t);
+  f.two(X, Y, 0, -150, { keep: true });
+  f.advance(120);
+  f.up(1); f.up(2);
+  const lifted = f.sent.length;
+  f.advance(1500);
+  assert.equal(f.sent.length, lifted);
+});
+
+test('fingers that report a moment apart at a steady pace give a steady momentum, never a leap', t => {
+  const f = touchFixture(t);
+  f.down(1, X - 40, Y); f.advance(0.5); f.down(2, X + 40, Y);
+  for (let i = 1; i <= 20; i++) { f.advance(7.5); f.move(1, X - 40, Y - 4 * i); f.advance(0.5); f.move(2, X + 40, Y - 4 * i); }
+  f.up(1);
+  const before = f.host().wheel.y;
+  f.up(2); f.advance(2500);
+  // 0.5 px/ms, falling by 0.94 every 16 ms: about 130 px more.
+  const glide = (before - f.host().wheel.y) / (before / -80);
+  assert.ok(glide > 90 && glide < 170, `${glide} px`);
+});

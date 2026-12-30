@@ -10,6 +10,10 @@ public sealed class InputContext
     internal readonly HashSet<string> Keys = new();
     internal readonly HashSet<int> Buttons = new();
     internal readonly TouchPinch Pinch = new();
+    /// <summary>The app in front keeps the pointer in place during this viewer's drag (true), or that's over (false).
+    /// Called on the input thread.</summary>
+    internal Action<bool>? PointerHeld;
+    internal (double X, double Y)? Pointer; // where this viewer has its pointer, outside the screen too; input thread only
     internal bool PinchUnavailable; // input thread only
 }
 
@@ -74,29 +78,82 @@ public sealed unsafe class InputInjector
 
     // --------------------------------------------------------------------------------------- mouse
 
-    /// <summary>Move to an absolute position in virtual-desktop pixels.</summary>
-    public void MoveTo(int x, int y)
+    // Input thread only.
+    private (int X, int Y) _moved;          // where our last move put the pointer, and when
+    private double _movedMs = double.NegativeInfinity;
+    private readonly HashSet<int> _down = new();
+    private HeldPointer? _drag;             // while a button is held: the drag, and whose it is
+    private InputContext? _dragger;
+
+    private static double NowMs => System.Diagnostics.Stopwatch.GetTimestamp() * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+
+    /// <summary>Move to an absolute position in virtual-desktop pixels. <paramref name="beyond"/>: the same position when
+    /// a drag left the screen, not kept inside it; it counts only as motion (see <see cref="HeldPointer"/>).</summary>
+    public void MoveTo(InputContext ctx, int x, int y, (double X, double Y)? beyond = null)
     {
         _queue.Post(() =>
         {
-            int vl = Native.GetSystemMetrics(Native.SM_XVIRTUALSCREEN);
-            int vt = Native.GetSystemMetrics(Native.SM_YVIRTUALSCREEN);
-            int vw = Math.Max(1, Native.GetSystemMetrics(Native.SM_CXVIRTUALSCREEN));
-            int vh = Math.Max(1, Native.GetSystemMetrics(Native.SM_CYVIRTUALSCREEN));
-            // Windows maps normalized -> pixel as floor(n * size / 65536). Aim for the pixel's centre
-            // so rounding can never land on the neighbour (the classic off-by-one at the far edge).
-            int nx = (int)Math.Clamp((((long)(x - vl) * 2 + 1) * 65536) / (2L * vw), 0, 65535);
-            int ny = (int)Math.Clamp((((long)(y - vt) * 2 + 1) * 65536) / (2L * vh), 0, 65535);
-            Span<Native.INPUT> input = stackalloc Native.INPUT[1];
-            input[0].type = Native.INPUT_MOUSE;
-            input[0].mi = new Native.MOUSEINPUT
+            var viewer = beyond ?? (x, y);
+            var to = (X: x, Y: y);
+            ctx.Pointer = viewer;
+            if (_drag != null && _dragger == ctx)
             {
-                dx = nx, dy = ny,
-                dwFlags = Native.MOUSEEVENTF_MOVE | Native.MOUSEEVENTF_ABSOLUTE | Native.MOUSEEVENTF_VIRTUALDESK,
-                dwExtraInfo = Native.InjectedTag,
-            };
-            Send(input);
+                var pointer = SettledPointer();
+                var next = _drag.Move(viewer, to, pointer);
+                if (next == null) return;
+                to = next.Value;
+            }
+            else if (_drag?.Captured == true) return; // someone else's pointer says nothing about how far the one dragging has moved
+            SendMove(to.X, to.Y);
+            _moved = to;
+            _movedMs = NowMs;
+            // An app can fence the pointer in: then it stops at the fence, which isn't the app putting it back.
+            if (_drag != null) _drag.Sent(Native.GetClipCursor(out var fence) ? Inside(to, fence) : to, _movedMs);
         }, absoluteMove: true);
+    }
+
+    private static (int X, int Y) Inside((int X, int Y) p, Native.RECT r) =>
+        r.Right <= r.Left || r.Bottom <= r.Top ? p : (Math.Clamp(p.X, r.Left, r.Right - 1), Math.Clamp(p.Y, r.Top, r.Bottom - 1));
+
+    private void SendMove(int x, int y)
+    {
+        int vl = Native.GetSystemMetrics(Native.SM_XVIRTUALSCREEN);
+        int vt = Native.GetSystemMetrics(Native.SM_YVIRTUALSCREEN);
+        int vw = Math.Max(1, Native.GetSystemMetrics(Native.SM_CXVIRTUALSCREEN));
+        int vh = Math.Max(1, Native.GetSystemMetrics(Native.SM_CYVIRTUALSCREEN));
+        // Windows maps normalized -> pixel as floor(n * size / 65536). Aim for the pixel's centre
+        // so rounding can never land on the neighbour (the classic off-by-one at the far edge).
+        int nx = (int)Math.Clamp((((long)(x - vl) * 2 + 1) * 65536) / (2L * vw), 0, 65535);
+        int ny = (int)Math.Clamp((((long)(y - vt) * 2 + 1) * 65536) / (2L * vh), 0, 65535);
+        Span<Native.INPUT> input = stackalloc Native.INPUT[1];
+        input[0].type = Native.INPUT_MOUSE;
+        input[0].mi = new Native.MOUSEINPUT
+        {
+            dx = nx, dy = ny,
+            dwFlags = Native.MOUSEEVENTF_MOVE | Native.MOUSEEVENTF_ABSOLUTE | Native.MOUSEEVENTF_VIRTUALDESK,
+            dwExtraInfo = Native.InjectedTag,
+        };
+        Send(input);
+    }
+
+    /// <summary>During a drag: where the pointer is, once it's clear whether our last move or the app put it there. Tells
+    /// the viewer when it turns out the app keeps it in place.</summary>
+    private (int X, int Y) SettledPointer(bool up = false)
+    {
+        while (true)
+        {
+            var at = Native.GetCursorPos(out var p) ? (p.X, p.Y) : _moved;
+            bool was = _drag!.Captured;
+            double ms = _drag.Wait(at, NowMs, up);
+            if (_drag.Captured && !was)
+            {
+                Log.Debug("input", "the app in front keeps the pointer in place: this drag goes on by its motion");
+                _dragger?.PointerHeld?.Invoke(true);
+            }
+            if (ms <= 0) return at;
+            // Before that's known, it's nearly always a matter of a moment: look again soon.
+            Thread.Sleep(_drag.Captured ? (int)Math.Ceiling(ms) : 1);
+        }
     }
 
     /// <summary>Relative motion (pointer lock / games). Not subject to Windows pointer acceleration? It is — like a real mouse.</summary>
@@ -104,6 +161,7 @@ public sealed unsafe class InputInjector
     {
         Post(() =>
         {
+            if (_drag?.Captured == false) _drag = null; // the motion alone goes out already
             Span<Native.INPUT> input = stackalloc Native.INPUT[1];
             input[0].type = Native.INPUT_MOUSE;
             input[0].mi = new Native.MOUSEINPUT { dx = dx, dy = dy, dwFlags = Native.MOUSEEVENTF_MOVE, dwExtraInfo = Native.InjectedTag };
@@ -133,11 +191,13 @@ public sealed unsafe class InputInjector
     {
         if (button is < 0 or > 4) return;
         lock (ctx) { if (down) ctx.Buttons.Add(button); else ctx.Buttons.Remove(button); }
-        Post(() => SendButton(button, down));
+        Post(() => SendButton(ctx, button, down));
     }
 
-    private void SendButton(int button, bool down)
+    private void SendButton(InputContext ctx, int button, bool down)
     {
+        // The app gets to put the pointer back first: the button goes up where the pointer is.
+        if (!down && _drag != null) SettledPointer(up: true);
         uint flags; uint data = 0;
         switch (button)
         {
@@ -151,6 +211,21 @@ public sealed unsafe class InputInjector
         input[0].type = Native.INPUT_MOUSE;
         input[0].mi = new Native.MOUSEINPUT { dwFlags = flags, mouseData = data, dwExtraInfo = Native.InjectedTag };
         Send(input);
+        if (down)
+        {
+            if (!_down.Add(button) || _down.Count > 1) return;
+            // (Right after a move the pointer may not show it yet.)
+            double now = NowMs;
+            var press = now - _movedMs >= HeldPointer.SettleMs && Native.GetCursorPos(out var p) ? (p.X, p.Y) : _moved;
+            _drag = new HeldPointer(press, ctx.Pointer ?? press, now);
+            _dragger = ctx;
+        }
+        else if (_down.Remove(button) && _down.Count == 0)
+        {
+            if (_drag?.Captured == true) _dragger?.PointerHeld?.Invoke(false);
+            _drag = null;
+            _dragger = null;
+        }
     }
 
     /// <summary>Wheel in WHEEL_DELTA units (120 = one notch); fractions give smooth trackpad scrolling. +dy = away from user (up).</summary>
@@ -288,7 +363,7 @@ public sealed unsafe class InputInjector
         {
             ctx.Pinch.End(cancel: true);
             foreach (var code in keys) if (KeyMap.TryGet(code, out var k)) SendKey(k, false);
-            foreach (var b in buttons) SendButton(b, false);
+            foreach (var b in buttons) SendButton(ctx, b, false);
         });
     }
 

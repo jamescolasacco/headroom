@@ -8,6 +8,8 @@ public enum Wire {
     public static let cursorPosition: UInt8 = 0x02
     public static let audioPacket: UInt8 = 0x03
     public static let cursorShape: UInt8 = 0x05
+    /// A watch stream's cursor: position, visibility and shape, with the host time they were so (docs/PROTOCOL.md).
+    public static let cursorTimedType: UInt8 = 0x06
 
     // client -> host
     public static let mouseAbs: UInt8 = 0x10
@@ -69,6 +71,18 @@ public enum Wire {
         b[1] = visible ? 1 : 0
         b.putI32(Int32(clamping: x), at: 4)
         b.putI32(Int32(clamping: y), at: 8)
+        return b
+    }
+
+    /// [0] type, [1] flags (1 = visible), [2..3] reserved, [4..7] shape id, [8..11] x, [12..15] y, [16..23] host µs.
+    public static func cursorTimed(x: Int, y: Int, visible: Bool, shapeId: UInt32, us: Int64) -> [UInt8] {
+        var b = [UInt8](repeating: 0, count: 24)
+        b[0] = cursorTimedType
+        b[1] = visible ? 1 : 0
+        b.putU32(shapeId, at: 4)
+        b.putI32(Int32(clamping: x), at: 8)
+        b.putI32(Int32(clamping: y), at: 12)
+        b.putI64(us, at: 16)
         return b
     }
 

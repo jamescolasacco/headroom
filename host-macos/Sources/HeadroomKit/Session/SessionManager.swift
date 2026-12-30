@@ -8,9 +8,25 @@ public enum SessionManager {
     private static var sessions: [ClientSession] = []
     private static var assertion: IOPMAssertionID = 0
     private static var activityAssertion: IOPMAssertionID = 0
+    /// The engine is an app with no window to macOS, which slows such apps down when nothing seems to need them (App
+    /// Nap: late timers, low priority). Not while someone is connected.
+    private static var busy: NSObjectProtocol?
     private static var changedHandlers: [() -> Void] = []
 
     public static var active: [ClientSession] { lock.lock(); defer { lock.unlock() }; return sessions }
+
+    /// Until when a session in control was congested lately: watch streams give way meanwhile (WatchFlow).
+    private static var controlCongestedUntilUs: Int64 = 0
+
+    /// A session in control is congested (its bitrate is coming down): watch streams on this computer back off too.
+    static func noteControlCongestion(nowUs: Int64) {
+        lock.lock(); controlCongestedUntilUs = nowUs + 2_000_000; lock.unlock()
+    }
+
+    static func controlCongested(nowUs: Int64) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return nowUs < controlCongestedUntilUs
+    }
 
     public static func onChanged(_ fn: @escaping () -> Void) {
         lock.lock(); changedHandlers.append(fn); lock.unlock()
@@ -24,6 +40,9 @@ public enum SessionManager {
         // one's first moves would drag with it and its first click would only end that drag.
         let stale = sessions.filter { $0 !== s && $0.device?.id != nil && $0.device?.id == s.device?.id }
         sessions.append(s)
+        if busy == nil {
+            busy = ProcessInfo.processInfo.beginActivity(options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical], reason: "A viewer is connected")
+        }
         if assertion == 0 {
             IOPMAssertionCreateWithName(kIOPMAssertionTypePreventUserIdleDisplaySleep as CFString, IOPMAssertionLevel(kIOPMAssertionLevelOn),
                                         "Headroom: a viewer is connected" as CFString, &assertion)
@@ -48,6 +67,7 @@ public enum SessionManager {
             IOPMAssertionRelease(assertion)
             assertion = 0
         }
+        if last, let b = busy { ProcessInfo.processInfo.endActivity(b); busy = nil }
         let handlers = changedHandlers
         lock.unlock()
         handlers.forEach { $0() }

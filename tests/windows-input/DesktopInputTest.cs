@@ -62,11 +62,11 @@ internal sealed class DesktopInputTest : Form
         var ctx = new InputContext();
         try
         {
-            input.MoveTo(a.X, a.Y);
+            input.MoveTo(ctx, a.X, a.Y);
             input.Button(ctx, 0, true);
-            input.MoveTo(b.X, b.Y);
+            input.MoveTo(ctx, b.X, b.Y);
             input.Button(ctx, 0, false);
-            input.MoveTo(a.X, a.Y);
+            input.MoveTo(ctx, a.X, a.Y);
             input.Key(ctx, "ControlLeft", true);
             input.Wheel(0, 120);
             input.Key(ctx, "ControlLeft", false);
@@ -93,7 +93,44 @@ internal sealed class DesktopInputTest : Form
             Console.WriteLine("Windows app received drag endpoints, Ctrl+wheel at cursor, and two spreading and released touch contacts");
         }
         finally { pinch.End(true); }
+        await CheckKnob(input, ctx);
         await CheckTitleBarDrag(input, ctx);
+    }
+
+    // A knob as music apps make them: a drag turns it by as far as each event moved the pointer, which then goes back.
+    private Point? _knobAt;
+    private int _knob;
+
+    protected override void OnMouseDown(MouseEventArgs e) { if (_knobAt != null) _knobAt = PointToScreen(e.Location); base.OnMouseDown(e); }
+
+    protected override void OnMouseMove(MouseEventArgs e)
+    {
+        if (_knobAt is { } home && e.Button == MouseButtons.Left)
+        {
+            var at = PointToScreen(e.Location);
+            if (at != home) { _knob += home.Y - at.Y; Cursor.Position = home; }
+        }
+        base.OnMouseMove(e);
+    }
+
+    private async Task CheckKnob(InputInjector input, InputContext ctx)
+    {
+        var at = PointToScreen(new Point(200, 200));
+        input.MoveTo(ctx, at.X, at.Y);
+        await Task.Delay(50);
+        _knobAt = at;
+        input.Button(ctx, 0, true);
+        for (int i = 1; i <= 20; i++) { await Task.Delay(16); input.MoveTo(ctx, at.X, at.Y - i * 3); }
+        await Task.Delay(50);
+        int up = _knob;
+        for (int i = 19; i >= 0; i--) { await Task.Delay(16); input.MoveTo(ctx, at.X, at.Y - i * 3); }
+        input.Button(ctx, 0, false);
+        await Task.Delay(100);
+        _knobAt = null;
+        // (A little more than the viewer moved is possible: an event can come before the app has put the pointer back.)
+        if (up is < 57 or > 72 || Math.Abs(_knob) > 12 || Cursor.Position != at)
+            throw new Exception($"Knob: turned {up} for 60 up, {_knob} once back; pointer {Cursor.Position}, expected {at}");
+        Console.WriteLine($"A knob that keeps the pointer in place turned {up} for a drag of 60, {_knob} once dragged back");
     }
 
     private async Task CheckTitleBarDrag(InputInjector input, InputContext ctx)
@@ -107,14 +144,14 @@ internal sealed class DesktopInputTest : Form
         // Deliver the complete physical mouse sequence independently of that thread.
         await Task.Run(async () =>
         {
-            input.MoveTo(grab.X, grab.Y);
+            input.MoveTo(ctx, grab.X, grab.Y);
             input.Button(ctx, 0, true);
             try
             {
                 for (int i = 1; i <= 8; i++)
                 {
                     await Task.Delay(20);
-                    input.MoveTo(grab.X + i * 6, grab.Y + i * 3);
+                    input.MoveTo(ctx, grab.X + i * 6, grab.Y + i * 3);
                 }
             }
             finally { input.Button(ctx, 0, false); }

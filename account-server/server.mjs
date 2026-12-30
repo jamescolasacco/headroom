@@ -24,7 +24,7 @@ import readline from 'node:readline';
 import { Duplex } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '0.4.15';
+const VERSION = '0.4.17';
 const here = path.dirname(fileURLToPath(import.meta.url));
 const env = process.env;
 const PORT = Number(env.PORT || 8780);
@@ -38,7 +38,7 @@ const WEB_ROOT = (() => {
 const SIGNUP = env.SIGNUP === 'closed' ? 'closed' : 'open'; // open (anyone with an email) | closed (add-user only)
 const NAME = env.NAME || 'Headroom';
 const RELAY = env.RELAY !== 'off';            // on (default) | off
-const TRUST_PROXY = env.TRUST_PROXY === '1';   // behind a reverse proxy: take the client IP from X-Forwarded-For
+const TRUST_PROXY = env.TRUST_PROXY === '1';   // behind a reverse proxy: take the client IP from what it says (clientIp)
 // Email (verification codes, password resets, sign-in alerts) through Resend.
 const RESEND_API_KEY = env.RESEND_API_KEY || '';
 const EMAIL_FROM = env.EMAIL_FROM || '';       // e.g. "Headroom <no-reply@example.com>", on a domain verified in Resend
@@ -53,6 +53,7 @@ const MIN_PASSWORD = Math.max(8, Number(env.MIN_PASSWORD) || 12);
 const BREACH_CHECK = env.BREACH_CHECK !== 'off';
 const DEVICE_IDLE_DAYS = Number(env.DEVICE_IDLE_DAYS ?? 90); // sign-ins unused this long expire (0 = never)
 const EMAIL_CODE_MINUTES = 15;
+const RESEND_MINUTES = 60;                       // how long "Send a new code" can replace one
 const GUEST_CODE_MINUTES = 10;
 const HEARTBEAT_S = 20;
 const ONLINE_S = 70;                           // a device counts as online if it checked in this recently
@@ -404,10 +405,16 @@ class HttpError extends Error {
 }
 const fail = (status, error, extra = {}) => { throw new HttpError(status, { error, ...extra }); };
 
-function clientIp(req) {
-  if (TRUST_PROXY) {
-    const f = req.headers['x-forwarded-for'];
-    if (f) return String(f).split(',')[0].trim();
+/**
+ * The viewer's or computer's address. Behind a proxy it's the last one in X-Forwarded-For: the proxy adds that itself,
+ * after whatever the caller claimed (an address made up there would get around the limits, and show in Accept). Cloudflare
+ * also names it in CF-Connecting-IP, right even with another proxy in between; believed only if it's in the list too.
+ */
+export function clientIp(req, trustProxy = TRUST_PROXY) {
+  if (trustProxy) {
+    const list = String(req.headers['x-forwarded-for'] || '').split(',').map(a => a.trim()).filter(Boolean);
+    const cf = String(req.headers['cf-connecting-ip'] || '').trim();
+    if (list.length) return list.includes(cf) ? cf : list.at(-1);
   }
   return (req.socket.remoteAddress || '?').replace(/^::ffff:/, '');
 }
@@ -504,7 +511,7 @@ function rawResponse(socket, status, reason, headers = {}, body = '') {
  * WebSockets so that reverse proxies and tunnels (Caddy, nginx, Cloudflare) pass them like any other. As a stream,
  * binary messages carry raw bytes (a tunnel's HTTP traffic); text messages are JSON ('text' events).
  */
-class WsLink extends Duplex {
+export class WsLink extends Duplex {
   constructor(socket, head) {
     super({ allowHalfOpen: false });
     this.socket = socket;
@@ -515,7 +522,11 @@ class WsLink extends Duplex {
     socket.on('data', d => { this.lastHeard = Date.now(); this.heard++; this.buf = this.buf.length ? Buffer.concat([this.buf, d]) : d; this.parse(); });
     socket.on('end', () => socket.destroy());
     socket.on('error', () => socket.destroy());
-    socket.on('close', () => { this.push(null); this.destroy(); });
+    // What it sent last may still be waiting here for a slower reader (the end of a download): that goes out first.
+    socket.on('close', () => {
+      this.push(null);
+      if (this.readableLength) this.once('end', () => this.destroy()); else this.destroy();
+    });
     if (this.buf.length) setImmediate(() => this.parse());
   }
 
@@ -870,19 +881,19 @@ export function createApp({ store, now = () => Date.now(), mail = sendMail }) {
   /** Starts an emailed-code step (sign-up, reset, new email): stores the code's hash, emails the code. */
   function startCode(key, to, subject, intro, extra = {}) {
     const code = emailCode();
-    if (pending.size > 10_000) for (const [k, v] of pending) if (v.expires < now()) pending.delete(k);
-    pending.set(key, { codeHash: sha256Hex(code), expires: now() + EMAIL_CODE_MINUTES * 60_000, attempts: 0, ...extra });
+    if (pending.size > 10_000) for (const [k, v] of pending) if (v.until < now()) pending.delete(k);
+    pending.set(key, { codeHash: sha256Hex(code), expires: now() + EMAIL_CODE_MINUTES * 60_000, until: now() + RESEND_MINUTES * 60_000, attempts: 0, ...extra });
     send(to, subject, `${intro}\n\nYour code: ${code}\n\nIt works for ${EMAIL_CODE_MINUTES} minutes. If you didn't ask for it, ignore this email.\n\n${site()}`);
   }
 
-  /** Checks an emailed code: five tries, then it's gone. */
+  /** Checks an emailed code: five tries, then it's no good (but "Send a new code" still replaces it). */
   function takeCode(req, key, code) {
     throttle(req, key);
     const p = pending.get(key);
-    if (!p || p.expires < now()) { pending.delete(key); limiter.fail(clientIp(req), key); fail(400, 'bad-code', { message: 'That code is wrong or expired. Ask for a new one.' }); }
+    if (!p || p.attempts >= 5 || p.expires < now()) { limiter.fail(clientIp(req), key); fail(400, 'bad-code', { message: 'That code is wrong or expired. Ask for a new one.' }); }
     const c = sha256Hex(String(code || '').replace(/\D/g, ''));
     if (!crypto.timingSafeEqual(Buffer.from(c), Buffer.from(p.codeHash))) {
-      if (++p.attempts >= 5) pending.delete(key);
+      p.attempts++;
       limiter.fail(clientIp(req), key);
       fail(400, 'bad-code', { message: p.attempts >= 5 ? 'Too many wrong codes. Ask for a new one.' : 'That code is wrong. Check the email and try again.' });
     }
@@ -985,8 +996,9 @@ export function createApp({ store, now = () => Date.now(), mail = sendMail }) {
       return { ok: true }; // the same whether or not the account exists
     },
 
-    // "Send a new code": only for a sign-up or reset from the last 15 minutes (which passed the human check), at
-    // most 3 times; the earlier code stops working. The same answer whether or not anything was sent.
+    // "Send a new code": only for a sign-up or reset from the last hour (which passed the human check), at most 3
+    // times, also when the earlier code ran out or was guessed at too often; that one stops working. The same answer
+    // whether or not anything was sent.
     'POST /api/account/resend': async (req) => {
       const body = await readJson(req);
       const email = normalizeEmail(body.email);
@@ -996,10 +1008,10 @@ export function createApp({ store, now = () => Date.now(), mail = sendMail }) {
       const account = reset ? store.accountByEmail(email) : null;
       const key = reset ? account && `reset:${account.id}` : `signup:${email}`;
       const p = key && pending.get(key);
-      if (p && p.expires > now() && (p.resends || 0) < 3) {
+      if (p && p.until > now() && (p.resends || 0) < 3) {
         limiter.note(...mailKeys(req, email));
-        if (reset) startCode(key, email, 'Your Headroom password reset code', 'Use this code to choose a new password.', { resends: (p.resends || 0) + 1 });
-        else startCode(key, email, 'Your Headroom sign-up code', 'Finish creating your Headroom account with this code.', { resends: (p.resends || 0) + 1 });
+        if (reset) startCode(key, email, 'Your Headroom password reset code', 'Use this code to choose a new password.', { resends: (p.resends || 0) + 1, until: p.until });
+        else startCode(key, email, 'Your Headroom sign-up code', 'Finish creating your Headroom account with this code.', { resends: (p.resends || 0) + 1, until: p.until });
       }
       return { ok: true };
     },
@@ -1262,7 +1274,8 @@ export function createApp({ store, now = () => Date.now(), mail = sendMail }) {
   /** The query string as it came, without any ticket (the rest byte for byte: file names in it stay as they were). */
   const withoutTicket = url => {
     if (!url.searchParams.has('ticket')) return url.search;
-    const kept = url.search.slice(1).split('&').filter(p => decodeURIComponent(p.split('=')[0]) !== 'ticket').join('&');
+    // (URLSearchParams reads anything; decodeURIComponent throws on a stray %.)
+    const kept = url.search.slice(1).split('&').filter(p => !new URLSearchParams(p).has('ticket')).join('&');
     return kept ? `?${kept}` : '';
   };
 
@@ -1297,6 +1310,7 @@ export function createApp({ store, now = () => Date.now(), mail = sendMail }) {
       res.end(body);
       return;
     }
+    if (res.destroyed) { tunnel.destroy(); return; } // they gave up while it opened: it would stay open for nobody
     const preq = http.request({
       createConnection: () => tunnel, setHost: false, // no agent: then Node uses createConnection
       method: req.method, path: target.path, headers: { Host: 'relay', ...forwardHeaders(req, ip, target.guest), Connection: 'close' },
@@ -1306,6 +1320,8 @@ export function createApp({ store, now = () => Date.now(), mail = sendMail }) {
       for (const [k, v] of Object.entries(pres.headers)) if (!HOP_BY_HOP.has(k) && k !== 'transfer-encoding') h[k] = v;
       res.writeHead(pres.statusCode, h);
       pres.pipe(res);
+      // The computer went away in the middle: say so (a broken download), rather than leave them waiting for the rest.
+      pres.on('close', () => { if (!pres.complete) res.destroy(); });
     });
     preq.on('error', e => {
       if (process.env.RELAY_DEBUG) console.error('relay proxy error', e);
@@ -1371,14 +1387,21 @@ export function createApp({ store, now = () => Date.now(), mail = sendMail }) {
         const ip = clientIp(req);
         const tunnel = await relay.openTunnel(target.relayId, { ip, country: countryOf(req), guest: !!target.guest, user: target.user }).catch(e => { rawResponse(socket, e.status || 502, 'Unavailable'); return null; });
         if (!tunnel) return;
+        if (socket.destroyed) { tunnel.destroy(); return; }
         const lines = [`GET ${target.path} HTTP/1.1`, 'Host: relay', 'Connection: Upgrade', 'Upgrade: websocket'];
         for (const [k, v] of Object.entries(forwardHeaders(req, ip, target.guest))) lines.push(`${k}: ${v}`);
         tunnel.write(lines.join('\r\n') + '\r\n\r\n');
         if (head?.length) tunnel.write(head);
         socket.setNoDelay(true);
         socket.pipe(tunnel).pipe(socket);
-        const close = () => { socket.destroy(); tunnel.destroy(); };
-        for (const s2 of [socket, tunnel]) { s2.on('close', close); s2.on('end', close); s2.on('error', close); }
+        // One side ending ends the other once what was on its way is out (pipe does that): the computer's last words
+        // ("the session ended") reach a viewer that's behind. A side that breaks off, or never takes the end, is cut.
+        const cut = () => { socket.destroy(); tunnel.destroy(); };
+        for (const [side, other] of [[socket, tunnel], [tunnel, socket]]) {
+          side.on('error', cut);
+          side.on('end', () => setTimeout(cut, 10_000).unref());
+          side.on('close', () => { if (side.readableEnded) other.resume(); else cut(); });
+        }
         return;
       }
       rawResponse(socket, 404, 'Not Found');
@@ -1389,7 +1412,17 @@ export function createApp({ store, now = () => Date.now(), mail = sendMail }) {
     }
   }
 
-  async function handle(req, res) {
+  /** A request this server can't make sense of, or a mistake here, costs that request only, never the server. */
+  function handle(req, res) {
+    respond(req, res).catch(e => {
+      console.error(e);
+      if (res.headersSent) { res.destroy(); return; }
+      res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end('{"error":"server error"}');
+    });
+  }
+
+  async function respond(req, res) {
     let url;
     try { url = new URL(req.url, 'http://x'); } catch { res.writeHead(400); res.end('bad path'); return; }
     const headers = {

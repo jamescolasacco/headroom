@@ -141,6 +141,8 @@ html, body {
   overscroll-behavior: none; caret-color: var(--light);
   scrollbar-color: var(--rim-strong) transparent;
 }
+/* during a session, behind a phone's keyboard as it slides in (session.js) */
+html.keyboard-up, .keyboard-up body { background: #000; }
 /* iOS standalone height bug (WebKit 301994): 100dvh comes up short. */
 @media (display-mode: standalone) { html { height: 100lvh; } }
 ::selection { background: color-mix(in srgb, var(--light) 32%, transparent); }
@@ -495,6 +497,7 @@ button.host-main:not(:disabled):not([aria-disabled="true"]):active { transform: 
 .dlg .actions { display: flex; gap: var(--s2); justify-content: flex-end; margin-top: var(--s5); flex-wrap: wrap; }
 .dlg .sub-h { font-size: var(--t-label); font-weight: 600; color: var(--ink); margin: var(--s5) 0 var(--s2); }
 .dlg .qr-mini { margin-top: var(--s2); }
+.dlg .mono { overflow-wrap: anywhere; } /* the two-factor key, on a narrow phone */
 /* "Remove …?" (dom.js confirmAction): a smaller dialog over whatever is open, one red button. On a phone it rises from
    the bottom edge, away from the row that was tapped, within reach of a thumb. */
 .dlg.confirm { width: min(420px, calc(100vw - 24px - var(--sal) - var(--sar))); }
@@ -580,6 +583,8 @@ button.task-row:not(:disabled):not([aria-disabled="true"]):active { transform: n
   opacity: 1; transform: translateX(-50%);
   transition-duration: .26s; /* in a little slower than out */
 }
+/* A finger has nothing to do on a message: it reaches what's under it (a scroll of the session starting there). */
+@media (hover: none) { .toast { pointer-events: none; } }
 @starting-style { .toast:popover-open { opacity: 0; transform: translate(-50%, 8px); } }
 @supports not selector(:popover-open) { .toast:not([hidden]) { opacity: 1; transform: translateX(-50%); } }
 

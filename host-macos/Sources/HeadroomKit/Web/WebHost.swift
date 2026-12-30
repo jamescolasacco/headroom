@@ -187,12 +187,12 @@ public final class WebHost: HttpApp {
             return .json(["ok": true])
         case (.POST, "/account/sync"):
             return .json(["ok": AccountService.shared.sync()])
-        case (.GET, "/test-input"), (.POST, "/test-input/reset"):
+        case (.GET, "/test-input"), (.POST, "/test-input/reset"), (.POST, "/test-input/knob"):
             // Test input (HEADROOM_TEST_INPUT with the test pattern): what reached the "app in front" instead of this Mac.
             guard TestInput.enabled else {
                 return .json(["error": "test-input-off", "message": "Start the engine with HEADROOM_TEST_INPUT=<file.jsonl> and --test-pattern."], status: .notFound)
             }
-            if req.method == .POST { TestInput.shared.reset() }
+            if sub == "/test-input/knob" { TestInput.shared.setKnob(body.bool("on")) } else if req.method == .POST { TestInput.shared.reset() }
             return .json(TestInput.shared.state)
         case (.POST, "/permissions/request"):
             // Shows the macOS prompt (or, once declined, the user must use System Settings).

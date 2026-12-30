@@ -21,6 +21,23 @@ public static class SessionManager
         get { lock (Gate) return Sessions.ToArray(); }
     }
 
+    /// <summary>
+    /// Until when a session in control was congested lately (Environment.TickCount64: each session's own clock starts with
+    /// it, so they can't share one): watch streams give way meanwhile (WatchFlow).
+    /// </summary>
+    private static long _controlCongestedUntilMs;
+
+    /// <summary>A session in control is congested (its bitrate is coming down): watch streams on this computer back off too.</summary>
+    public static void NoteControlCongestion()
+    {
+        lock (Gate) _controlCongestedUntilMs = Environment.TickCount64 + 2000;
+    }
+
+    public static bool ControlCongested()
+    {
+        lock (Gate) return Environment.TickCount64 < _controlCongestedUntilMs;
+    }
+
     public static event Action? Changed;
 
     public static void Register(ClientSession s)

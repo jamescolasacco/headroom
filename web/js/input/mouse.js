@@ -90,8 +90,13 @@ export class MouseInput {
 
   // ------------------------------------------------------------------ movement
 
+  /**
+   * A drag goes on past the picture's edge: a knob that holds the pointer in place still turns (the computer keeps any
+   * other pointer on its screen).
+   */
   _absolute(e) {
-    this.pendingMove = this._localPointer(e);
+    const p = this._localPointer(e);
+    this.pendingMove = this.buttons.size && Number.isFinite(p.x) && Number.isFinite(p.y) ? { nx: p.x, ny: p.y } : p;
   }
 
   _localPointer(e) {
@@ -199,7 +204,10 @@ export class MouseInput {
         this.buttons.delete(b);
       }
       this.ctx.conn.sendBinary(P.mouseButton(b, down));
-      if (!down && this.buttons.size === 0) this.ctx.mods?.releaseAfterClick();
+      if (!down && this.buttons.size === 0) {
+        this.ctx.cursor.setHeld?.(false);
+        this.ctx.mods?.releaseAfterClick();
+      }
     }
   }
 
@@ -215,7 +223,10 @@ export class MouseInput {
     this.lastPinch = -Infinity;
     this.pointerId = null;
     for (const b of this.buttons) this.ctx.conn.sendBinary(P.mouseButton(b, false));
-    if (this.buttons.size) this.ctx.mods?.releaseAfterClick();
+    if (this.buttons.size) {
+      this.ctx.cursor.setHeld?.(false);
+      this.ctx.mods?.releaseAfterClick();
+    }
     this.buttons.clear();
   }
 

@@ -76,6 +76,13 @@ public sealed class CaptureSource : IDisposable
     public GpuDevice? Gpu { get; private set; }
     public long FrameVersion => Interlocked.Read(ref _frameVersion);
     private long _frameVersion;
+    /// <summary>
+    /// When the screen first looked like the latest picture: DXGI's present time, a QueryPerformanceCounter value, as
+    /// Stopwatch timestamps are (the sound's capture times are on the same counter). Read it with <see cref="FrameVersion"/>
+    /// inside <see cref="WithLatest"/>, so the two belong to the picture converted.
+    /// </summary>
+    public long FrameCapturedTicks => Interlocked.Read(ref _frameCapturedTicks);
+    private long _frameCapturedTicks;
     /// <summary>Bumped whenever the shared texture is recreated (size/format/device change).</summary>
     public long Generation => Interlocked.Read(ref _generation);
     private long _generation;
@@ -213,7 +220,7 @@ public sealed class CaptureSource : IDisposable
                     continue;
                 }
 
-                bool newImage = false;
+                bool newImage = false, missed = false;
                 try
                 {
                     // Publish cursor changes before the texture copy can wait on the encoder.
@@ -224,13 +231,22 @@ public sealed class CaptureSource : IDisposable
                     if (info.LastPresentTime != 0 && resource != null)
                     {
                         using var tex = resource.QueryInterface<ID3D11Texture2D>();
-                        newImage = CopyToShared(tex);
+                        newImage = CopyToShared(tex, (long)info.LastPresentTime);
+                        missed = !newImage;
                     }
                 }
                 finally
                 {
                     resource?.Dispose();
                     _dup.ReleaseFrame();
+                }
+                // DXGI hands over a change once: this one would show only with the next, which on a still screen may be
+                // minutes away. A new duplication starts with the whole screen as it is now.
+                if (missed)
+                {
+                    Log.Debug("capture", $"{Monitor.Id}: a picture couldn't be handed over in time; taking the screen again");
+                    ResetDuplication();
+                    continue;
                 }
                 if (newImage) SignalFrame(); // (CopyToShared bumped the version)
                 else BlankIfNoImageYet(); // e.g. only the pointer moved
@@ -359,7 +375,7 @@ public sealed class CaptureSource : IDisposable
     {
         try { _dup?.Dispose(); } catch { }
         _dup = null;
-        if (_cursor.Update(false, null, Monitor.Width, Monitor.Height)) CursorMoved?.Invoke(this);
+        _cursor.Reset();
     }
 
     private void ReleaseShared()
@@ -422,7 +438,7 @@ public sealed class CaptureSource : IDisposable
         Interlocked.Increment(ref _generation);
     }
 
-    private bool CopyToShared(ID3D11Texture2D src)
+    private bool CopyToShared(ID3D11Texture2D src, long presentTicks)
     {
         var d = src.Description;
         EnsureShared(d.Width, d.Height);
@@ -430,7 +446,8 @@ public sealed class CaptureSource : IDisposable
         try
         {
             _capContext!.CopyResource(_capShared, src);
-            // In the same hold as the picture, so a consumer (WithLatest) reads the version of what it converts.
+            // In the same hold as the picture, so a consumer (WithLatest) reads the version (and time) of what it converts.
+            Interlocked.Exchange(ref _frameCapturedTicks, presentTicks != 0 ? presentTicks : System.Diagnostics.Stopwatch.GetTimestamp());
             Interlocked.Increment(ref _frameVersion);
         }
         finally { _capMutex!.ReleaseSync(0); }
@@ -453,6 +470,7 @@ public sealed class CaptureSource : IDisposable
         {
             using var view = _capDevice!.CreateRenderTargetView(_capShared!);
             _capContext!.ClearRenderTargetView(view, new Vortice.Mathematics.Color4(0f, 0f, 0f, 1f));
+            Interlocked.Exchange(ref _frameCapturedTicks, System.Diagnostics.Stopwatch.GetTimestamp());
             Interlocked.Increment(ref _frameVersion);
         }
         finally { _capMutex!.ReleaseSync(0); }
@@ -460,12 +478,26 @@ public sealed class CaptureSource : IDisposable
         SignalFrame();
     }
 
+    private string? _cursorKind;
+
     private void UpdateCursorPosition(bool? separate)
     {
         var ci = new Native.CURSORINFO { cbSize = Marshal.SizeOf<Native.CURSORINFO>() };
-        (int X, int Y, bool Showing)? sample = null;
+        DesktopCursor.Sample? sample = null;
         if (Native.GetCursorInfo(ref ci))
-            sample = (ci.ptScreenPos.X - Monitor.X, ci.ptScreenPos.Y - Monitor.Y, (ci.flags & 1) != 0);
+        {
+            bool undrawn = (ci.flags & Native.CURSOR_SUPPRESSED) != 0 || Native.GetSystemMetrics(Native.SM_MOUSEPRESENT) == 0;
+            sample = new(ci.ptScreenPos.X - Monitor.X, ci.ptScreenPos.Y - Monitor.Y, (ci.flags & Native.CURSOR_SHOWING) != 0, undrawn);
+            // Why a viewer sees no pointer, or two: the first thing to know when that's reported.
+            var kind = undrawn ? "not drawn by Windows (touch used last, or no mouse): viewers draw it"
+                : (ci.flags & Native.CURSOR_SHOWING) == 0 ? "hidden by the app in front"
+                : separate == false ? "drawn into the picture" : separate == true ? "apart from the picture" : null;
+            if (kind != null && kind != _cursorKind)
+            {
+                _cursorKind = kind;
+                Log.Debug("capture", $"{Monitor.Id}: pointer {kind}");
+            }
+        }
         if (_cursor.Update(separate, sample, Monitor.Width, Monitor.Height)) CursorMoved?.Invoke(this);
     }
 

@@ -8,6 +8,7 @@ import { KeyboardInput } from './input/keyboard.js';
 import { MouseInput } from './input/mouse.js';
 import { TouchInput } from './input/touch.js';
 import { SoftKeyboard } from './input/softkbd.js';
+import { ScreenArea, isTextField } from './input/screenarea.js';
 import { StickyModifiers, ExtraKeysBar } from './ui/extrakeys.js';
 import { TypingPreview } from './ui/typing.js';
 import { ClipboardSync } from './clipboard.js';
@@ -15,7 +16,7 @@ import { Toolbar } from './ui/toolbar.js';
 import { StatsOverlay } from './ui/stats.js';
 import { loadPrefs, savePrefs, touchHost } from './store.js';
 import { isIPhone, isIPad, isTouchPrimary, hasWebCodecs, secure, canFullscreen, isApple, postNative, onNative } from './platform.js';
-import { toast, closeSheet, h } from './ui/dom.js';
+import { toast, clearToast, closeSheet, scrollToField, h } from './ui/dom.js';
 import { lightOf } from './ui/light.js';
 import { JoinNotices, avatar } from './ui/people.js';
 
@@ -36,6 +37,8 @@ export class Session {
     this.monitorId = this.prefs.monitor || null;
     // Until the computer says what this session may do (welcome), offer nothing beyond watching.
     this.permissions = { input: false, clipboard: false, files: false, audio: false };
+    this.watchHost = false; // the computer can send a watch stream (its welcome says so)
+    this.watching = false;  // and this session gets one: it can't control (docs/PROTOCOL.md section 7)
     this.hostStats = null;
     this.videoConfig = null;
     this.lastFrameAt = 0;
@@ -65,6 +68,7 @@ export class Session {
    */
   prepare() {
     if (this.disposed) return;
+    if (isTextField(document.activeElement)) document.activeElement.blur(); // the code or name typed there: its keyboard goes too
     $('home').hidden = true;
     const viewer = $('viewer');
     viewer.dataset.light = String(this.light);
@@ -80,6 +84,7 @@ export class Session {
   }
 
   async start() {
+    if (this.disposed) return; // cancelled just as the computer answered: nothing may be left listening
     if (!secure || !hasWebCodecs) {
       this._overlay('This browser can\'t decode the stream', !secure
         ? 'Open Headroom over HTTPS (or localhost). Video decoding needs a secure connection.'
@@ -104,7 +109,7 @@ export class Session {
     this.mods = new StickyModifiers(null);
 
     const inputAllowed = () => this.permissions.input && this.conn.isOpen;
-    const onUserGesture = () => { this.clipboard.onUserGesture(); this.audio.ctx?.state === 'suspended' && this.audio.ctx.resume().catch(() => { }); };
+    const onUserGesture = () => { this.clipboard.onUserGesture(); this.audio.wake(); this.presenter.play(); };
 
     // What you type on a phone's keyboard, in a box on top of the keys while the keyboard is up (its eye hides it).
     this.typing = new TypingPreview($('typing'));
@@ -139,6 +144,7 @@ export class Session {
       onPress: () => this.typing.reset(), // a click puts the cursor somewhere else
     });
 
+    this.area = new ScreenArea({ signal: this.life.signal, onChange: () => this._fitToScreen() });
     this.softkbd = new SoftKeyboard({ sink, signal: this.life.signal, conn: this.conn, keyboard: this.keyboard, mods: this.mods, touch: isTouchPrimary || isIPad, echo: this.typing, inputAllowed });
     this.extraKeys = new ExtraKeysBar($('extra-keys'), {
       signal: this.life.signal, keyboard: this.keyboard, mods: this.mods, conn: this.conn,
@@ -157,7 +163,7 @@ export class Session {
     this.softkbd.addEventListener('change', () => {
       const open = this.softkbd.open;
       // First: the picture keeps its size while the keyboard takes the bottom of the screen (it pans instead).
-      this.viewport.setKeyboard(open);
+      this.viewport.setKeyboard(open || !!this.area.keyboard, this.area.keyboard);
       this.typing.setActive(open);
       this.extraKeys.setKeyboardOpen(open);
       if (open) { this.extraKeys.show(); this._followUntil = performance.now() + 1500; }
@@ -185,10 +191,6 @@ export class Session {
     this.stats = new StatsOverlay($('stats'), this);
     this.stats.setVisible(this.prefs.stats);
     this._lockPageZoom(true);
-    this._onScreen = () => this._fitToScreen();
-    window.addEventListener('resize', this._onScreen);
-    window.visualViewport?.addEventListener('resize', this._onScreen);
-    window.visualViewport?.addEventListener('scroll', this._onScreen);
     this._fitToScreen();
 
     this._wireConnection();
@@ -254,7 +256,7 @@ export class Session {
    * Settings. PCM needs no decoder, so it's also what a browser without WebCodecs' Opus decoder asks for.
    */
   _audioRequest() {
-    const priority = !!this.prefs.audioPriority;
+    const priority = !!this.watching || !!this.prefs.audioPriority; // a watch stream's sound is never dropped
     const opus = this.audio.opusSupported !== false;
     const lossless = !opus || (priority && this.prefs.audioQuality === 'lossless');
     return { mode: lossless ? 'pcm24' : 'opus', priority };
@@ -313,16 +315,30 @@ export class Session {
     this.toolbar?.refresh();
   }
 
+  /** A message about this session: it goes when the session does. */
+  _say(message, ms) {
+    this._said = message;
+    toast(message, ms);
+  }
+
   // ------------------------------------------------------------------ connection
 
+  /** The app in front on the computer keeps the pointer in place during a drag from here, or no longer does. */
+  _pointerHeld(held) {
+    this.touch.pointerHeld(held);
+    this.cursor.setHeld(held && (this.touch.captured || this.mouse.buttons.size > 0)); // (not if that drag is over here)
+    if (this._cursorAt) this._cursorPosition(this._cursorAt);
+  }
+
   _cursorPosition(p) {
+    this._cursorAt = p;
     clearTimeout(this._lateCursorTimer);
     const cursor = this.cursor;
     const apply = () => {
       const v = this.viewport;
       // A pointer on another monitor must not become the next trackpad starting point.
       if (!p.visible && (p.x < 0 || p.y < 0 || (v.srcW && p.x >= v.srcW) || (v.srcH && p.y >= v.srcH))) {
-        cursor.setVisible(false);
+        cursor.setAway();
         return;
       }
       cursor.setPosition(p.x, p.y, p.visible);
@@ -349,6 +365,8 @@ export class Session {
     c.addEventListener('welcome', e => {
       const w = e.detail;
       this.audioMode = null; // a new session on the computer: it says again what it sends
+      if (this._welcomed) this.audio.restart?.();
+      this._cursorAt = null;
       this.joins.reset();    // and who is there
       this.monitors = w.monitors || [];
       // Back after a reconnect: what changed meanwhile (control turned off while it was away) applies as it would live.
@@ -356,20 +374,25 @@ export class Session {
       else this.permissions = w.permissions || this.permissions;
       clearTimeout(this._lateCursorTimer);
       this.cursor?.reset();
+      this._cursorQueue = []; // (a watch stream's timed reports from the last connection: another clock)
       this.cursor?.setMode(this.permissions.input ? (isTouchPrimary ? 'overlay' : 'css') : 'watch');
       this.touchPinch = w.touchPinch === true;
       this.elevated = w.elevated;
+      // A computer that can send a watch stream is asked for one; it sends it whenever this session can't control.
+      this.watchHost = w.watch >= 1;
+      if (this.watchHost) c.sendJson({ t: 'watch', on: true });
       this.hostInfo = w.host;
       if (w.host?.os && w.host.os !== this.host.os) { this.host.os = w.host.os; touchHost(this.host.id, { os: w.host.os }); }
       this.keyboard.setProfile(this.prefs.keyboardProfile, this.hostOs);
       this.extraKeys.setHost(this.hostOs);
       this.typing.setHost(this.hostOs);
-      if (!this.monitors.some(m => m.id === this.monitorId)) this.monitorId = (this.monitors.find(m => m.primary) || this.monitors[0])?.id;
+      this._keepMonitor();
+      this._updateWatch();
       this.sendStart();
       this.toolbar.refresh();
       // A guest's first welcome: they let you in. Say so, and what they can do about it.
       if (this.host.support && !this._welcomed) {
-        toast(this.permissions.input
+        this._say(this.permissions.input
           ? `You're connected to ${this.host.name}. They can stop this at any time.`
           : `You're connected to ${this.host.name} to watch: they didn't give you control. They can stop this at any time.`, 6000);
       }
@@ -385,6 +408,8 @@ export class Session {
       this.presenter.configure(cfg);
       if (otherDisplay) this.viewport.zoom = 1; // another display starts unzoomed, even one the same size as the last
       this.viewport.setSizes(cfg.width, cfg.height, cfg.sourceWidth, cfg.sourceHeight);
+      // The pointer's place can come first: whether that's on this display shows only now.
+      if (this._cursorAt) this._cursorPosition(this._cursorAt);
       this.monitorId = cfg.monitor;
       this._hideOverlay();
     });
@@ -395,8 +420,15 @@ export class Session {
       this.frameStats.encodeMs = f.encodeMs;
       this.presenter.frame(f);
     });
-    c.addEventListener('cursor-shape', e => this.cursor.setShape(e.detail));
+    // (On a watch stream a shape shows when a timed report names it: its moment may still be ahead.)
+    c.addEventListener('cursor-shape', e => this.cursor.setShape(e.detail, !this.watching));
+    c.addEventListener('cursor-timed', e => {
+      (this._cursorQueue ??= []).push(e.detail);
+      if (this._cursorQueue.length > 600) this._cursorQueue.splice(0, this._cursorQueue.length - 600);
+      this._applyCursor(!this.watching);
+    });
     c.addEventListener('cursor-pos', e => this._cursorPosition(e.detail));
+    c.addEventListener('pointer-held', e => this._pointerHeld(!!e.detail.held));
     c.addEventListener('audio', e => this.audio.packet(e.detail));
     c.addEventListener('audio-mode', e => this._onAudioMode(e.detail));
     c.addEventListener('clip', e => this.clipboard.onRemote(e.detail.text || ''));
@@ -416,7 +448,7 @@ export class Session {
     c.addEventListener('permissions', e => this._applyPermissions({ ...this.permissions, ...(e.detail.permissions || {}) }));
     c.addEventListener('monitors', e => {
       this.monitors = e.detail.monitors;
-      if (!this.monitors.some(m => m.id === this.monitorId)) this.monitorId = (this.monitors.find(m => m.primary) || this.monitors[0])?.id;
+      this._keepMonitor();
       // A display woke up (the stream starts on it now): Auto's size for it, at once, so the first picture is that size.
       const res = this.prefs.resolution;
       if (res === 'auto' || res === 'device') {
@@ -458,6 +490,8 @@ export class Session {
       this.clipboard.clear();
       this._dropHint(false);
       this.setAudio(false);
+      this._ended = true;
+      this._releaseWakeLock(); // nothing to watch anymore: the screen may go dark
       this.toolbar.refresh();
       const back = [{ label: 'Back', primary: true, onClick: () => this.stop() }];
       if (m.code === 'ended') {
@@ -487,7 +521,7 @@ export class Session {
     c.addEventListener('state', e => {
       const { state, attempt, reason } = e.detail;
       if (state === 'reconnecting') {
-        closeSheet();
+        this.toolbar.dropSheet();
         this._releaseInput();
         this.typing?.reset();
         this.clipboard.clear();
@@ -526,14 +560,24 @@ export class Session {
       this.cursor?.setMode('watch');
       this.softkbd?.hide();
       this.extraKeys?.hide(); // (kept pinned: it comes back with control)
-      toast('View only: they turned off control.', 5000);
+      this._say('View only: they turned off control.', 5000);
     } else if (!was.input && next.input) {
       this.touch?.releaseAll();
       this.cursor?.setMode(isTouchPrimary ? 'overlay' : 'css');
       if (this.extraKeysPinned) this.extraKeys?.show();
-      toast('You can control the screen now.', 4000);
+      this._say('You can control the screen now.', 4000);
     }
+    this._updateWatch();
     this.toolbar?.refresh();
+  }
+
+  /**
+   * The display shown stays the one chosen while the computer has it; else its main one. None at all (they're
+   * asleep) says nothing about the choice: the computer starts on it when they wake.
+   */
+  _keepMonitor() {
+    if (!this.monitors.length || this.monitors.some(m => m.id === this.monitorId)) return;
+    this.monitorId = (this.monitors.find(m => m.primary) || this.monitors[0]).id;
   }
 
   sendStart() {
@@ -612,6 +656,50 @@ export class Session {
       this.conn.sendJson({ t: 'keyframe' });
     });
     this.presenter.addEventListener('decoded', e => { this.frameStats.decodeMs = e.detail.decodeMs; });
+    // A watch stream: the picture's clock (its offset times the pointer; what it needs more of, the sound gives).
+    this.presenter.addEventListener('watch', e => {
+      if (!e.detail.on) return;
+      this.audio.setExtra?.(e.detail.extraMs || 0);
+      this._applyCursor();
+    });
+    this.audio.addEventListener('clock', e => this.presenter.setAudioClock(e.detail));
+  }
+
+  /**
+   * A watch stream (docs/PROTOCOL.md section 7): this session can't control, and the computer can send one. Then
+   * picture, sound and pointer play in sync a little behind live; with control, at once. Says so to the computer the
+   * first time (the computer decides by the same two things: asked, and no control).
+   */
+  _updateWatch() {
+    const watching = !!this.watchHost && !this.permissions.input;
+    if (watching === this.watching) return;
+    this.watching = watching;
+    this.presenter.setWatch(watching);
+    this.audio.configure?.({ watch: watching });
+    if (!watching) this._applyCursor(true); // what was waiting shows now
+    this._audioSettingsChanged(); // a watch stream's sound always comes first (priority)
+    this.toolbar?.refresh();
+  }
+
+  /** The pointer on a watch stream: each report when the picture of its moment is on screen (`flush`: now). */
+  _applyCursor(flush = false) {
+    const q = this._cursorQueue;
+    if (!q?.length) return;
+    const off = this.presenter.watchState?.offsetMs;
+    const now = performance.timeOrigin + performance.now();
+    let last = -1;
+    for (let i = 0; i < q.length; i++) {
+      if (flush || !Number.isFinite(off) || q[i].us / 1000 + off <= now) last = i; else break;
+    }
+    if (last >= 0) {
+      const p = q[last];
+      q.splice(0, last + 1);
+      this.cursor.showShape(p.shapeId);
+      this._cursorPosition(p);
+    }
+    if (q.length && !this._cursorRaf) {
+      this._cursorRaf = requestAnimationFrame(() => { this._cursorRaf = 0; this._applyCursor(); });
+    }
   }
 
   // ------------------------------------------------------------------ lifecycle
@@ -644,6 +732,8 @@ export class Session {
       } else {
         this.softkbd.viewportChanged();
         this._requestWakeLock();
+        this.audio.wake();
+        this.presenter.play();
         this.conn.resume();
       }
     };
@@ -683,24 +773,36 @@ export class Session {
    * on-screen keyboard comes up, iOS shrinks that part, and can shift it, without resizing the page itself.
    */
   _fitToScreen() {
-    const vv = window.visualViewport, viewer = $('viewer');
-    if (vv) {
-      Object.assign(viewer.style, {
-        top: `${vv.offsetTop}px`, left: `${vv.offsetLeft}px`, width: `${vv.width}px`, height: `${vv.height}px`, right: 'auto', bottom: 'auto',
+    const a = this.area.measure(), keyboard = this.area.keyboard;
+    if (a) {
+      Object.assign($('viewer').style, {
+        top: `${a.top}px`, left: `${a.left}px`, width: `${a.width}px`, height: `${a.height}px`, right: 'auto', bottom: 'auto',
       });
     }
-    // A keyboard that came back or went away by itself: typing (the dock, the toolbar, the picture's keyboard mode)
-    // follows it before anything is laid out.
+    // Behind a keyboard still sliding in, the page is black like the session, not a bright strip.
+    document.documentElement.classList.toggle('keyboard-up', !!keyboard);
+    // A keyboard that came back or went away by itself: typing (the dock, the toolbar) follows it before anything is
+    // laid out. The picture keeps its size for a keyboard that types into a sheet too.
     this.softkbd?.viewportChanged();
-    // What the on-screen keyboard covers of the page (messages are shown outside the session: layoutChrome).
-    this._covered = vv ? Math.max(0, document.documentElement.clientHeight - vv.offsetTop - vv.height) : 0;
+    this.viewport.setKeyboard(!!this.softkbd?.open || !!keyboard, keyboard);
+    this._covered = a?.below || 0; // (messages are shown outside the session: layoutChrome)
     this.layoutChrome();
     this.viewport.layout();
+    this._showField(keyboard);
     // The keyboard just came up: bring the pointer (where you clicked to type) into view above it.
     if (this.viewport.keyboard && performance.now() < (this._followUntil || 0)) {
       const n = this.cursor.normalized;
       this.viewport.follow(n.nx, n.ny, 72);
     }
+  }
+
+  /** The keyboard came up for a field in a sheet (or its size changed): the sheet scrolls to it, once. */
+  _showField(keyboard) {
+    const field = document.activeElement, sheet = $('sheet');
+    const shown = keyboard && sheet.contains(field) && isTextField(field) ? field : null;
+    if (shown && (shown !== this._shownField || keyboard !== this._shownAbove)) scrollToField(sheet, shown);
+    this._shownField = shown;
+    this._shownAbove = keyboard;
   }
 
   /**
@@ -712,7 +814,8 @@ export class Session {
   layoutChrome() {
     const v = this.viewport;
     if (!v || !this.extraKeys) return;
-    const keys = this.extraKeys.visible ? this.extraKeys.el.offsetHeight : 0;
+    // (While the keyboard types into a sheet, the sheet needs what little room there is: it covers the keys.)
+    const keys = this.extraKeys.visible && (this.softkbd?.open || !this.area?.keyboard) ? this.extraKeys.el.offsetHeight : 0;
     v.viewer.style.setProperty('--keys-h', `${keys}px`);
     const top = this.toolbar?.touchUi ? this._safeTop() : 0;
     const bar = this.toolbar ? this.toolbar.place(keys, top) : 0;
@@ -767,16 +870,21 @@ export class Session {
 
   async _requestWakeLock() {
     try {
-      if (navigator.wakeLock && document.visibilityState === 'visible' && !this.disposed && !this.wakeLock && !this.requestingWakeLock) {
+      if (navigator.wakeLock && document.visibilityState === 'visible' && !this.disposed && !this._ended && !this.wakeLock && !this.requestingWakeLock) {
         this.requestingWakeLock = true;
         try {
           const lock = await navigator.wakeLock.request('screen');
-          if (this.disposed) { await lock.release(); return; }
+          if (this.disposed || this._ended) { await lock.release(); return; }
           this.wakeLock = lock;
           lock.addEventListener('release', () => { if (this.wakeLock === lock) this.wakeLock = null; });
         } finally { this.requestingWakeLock = false; }
       }
     } catch { /* not allowed (e.g. low battery) */ }
+  }
+
+  _releaseWakeLock() {
+    this.wakeLock?.release().catch(() => { });
+    this.wakeLock = null;
   }
 
   // ------------------------------------------------------------------ actions
@@ -925,6 +1033,7 @@ export class Session {
     this._offNative?.();
     postNative({ cmd: 'session', active: false });
     closeSheet();
+    clearToast(this._said);
     this._dropHint(false);
     try { this.keyboard?.detach(); } catch { }
     try { this.mouse?.detach(); } catch { }
@@ -939,7 +1048,7 @@ export class Session {
     this.audio?.close();
     this.clipboard?.dispose();
     this.stats?.dispose();
-    this.wakeLock?.release().catch(() => { });
+    this._releaseWakeLock();
     if (this.fullscreen) (document.exitFullscreen || document.webkitExitFullscreen)?.call(document);
     document.removeEventListener('visibilitychange', this._onVis);
     window.removeEventListener('pageshow', this._onPageShow);
@@ -952,9 +1061,6 @@ export class Session {
     window.removeEventListener('dragover', this._onDragOver);
     window.removeEventListener('dragleave', this._onDragLeave);
     window.removeEventListener('drop', this._onDrop);
-    window.removeEventListener('resize', this._onScreen);
-    window.visualViewport?.removeEventListener('resize', this._onScreen);
-    window.visualViewport?.removeEventListener('scroll', this._onScreen);
     this._lockPageZoom(false);
     // The screen shrinks back into its tile as it was: its picture and its place on the page go only once the
     // transition has taken its last look at it (leaveWith runs `leave` then), so it doesn't blank or jump first.
@@ -962,6 +1068,7 @@ export class Session {
       this.presenter?.close();
       for (const k of ['top', 'left', 'width', 'height', 'right', 'bottom', '--keys-h', '--inset-bottom']) $('viewer').style.removeProperty(k);
       document.documentElement.style.removeProperty('--inset-bottom');
+      document.documentElement.classList.remove('keyboard-up');
       $('overlay').hidden = true;
       $('stats').hidden = true;
       $('toolbar').replaceChildren();

@@ -1,6 +1,7 @@
 // Remote cursor rendering.
 //  * "css" mode (a real mouse over the view): the local OS cursor *is* the remote cursor — we set its image
-//    to the host's current shape, so it moves with zero latency and still looks right (I-beam, resize...).
+//    to the host's current shape, so it moves with zero latency and still looks right (I-beam, resize...). While an app
+//    there keeps the pointer in place during a drag (setHeld), it's drawn there instead and the mouse's own is hidden.
 //  * "overlay" follows a finger locally. "locked" follows the host in relative mode.
 //  * "watch" shows the host's pointer independently of a spectator's own mouse.
 
@@ -29,7 +30,9 @@ export class CursorRenderer {
     this.cssCache.clear();
     this.current = null;
     this.visible = false;
+    this.away = true; // on none of what's shown here, as far as is known: see setAway
     this.positioned = false;
+    this.held = false;
     this.x = this.y = 0;
     this.el.replaceChildren();
     this.el.hidden = true;
@@ -57,7 +60,17 @@ export class CursorRenderer {
     this._layout();
   }
 
-  setShape({ id, w, h, hotX, hotY, rgba }) {
+  /** An app on the computer keeps the pointer in place during a drag here: it stays (or hides) where the computer has it. */
+  setHeld(held) {
+    if (this.held === held) return;
+    this.held = held;
+    this.revision++;
+    this.cancelLocal();
+    this._layout();
+  }
+
+  /** A shape from the computer, shown now (or only kept, `show` false: a watch stream shows it at its moment). */
+  setShape({ id, w, h, hotX, hotY, rgba }, show = true) {
     let s = this.shapes.get(id);
     if (rgba) {
       if (!w || !h || w > 512 || h > 512 || rgba.length !== w * h * 4) return;
@@ -70,6 +83,15 @@ export class CursorRenderer {
       this.shapes.set(id, s);
       if (this.shapes.size > 64) this.shapes.delete(this.shapes.keys().next().value);
     }
+    if (show) this._use(s);
+  }
+
+  /** A shape kept earlier, by its id (a watch stream's timed report names it). */
+  showShape(id) {
+    this._use(this.shapes.get(id));
+  }
+
+  _use(s) {
     if (s && this.current === s) return;
     // Older hosts sometimes refer to an evicted shape. Never leave the previous tool's cursor in its place.
     this.current = s || null;
@@ -79,14 +101,14 @@ export class CursorRenderer {
   setPosition(x, y, visible) {
     this.positioned = true;
     this.x = x; this.y = y;
-    if (visible !== this.visible) { this.visible = visible; this._applyCss(); }
-    if (this.mode !== 'css') this._placeOverlay();
+    if (visible !== this.visible || this.away) { this.visible = visible; this.away = false; this._applyCss(); }
+    if (this.mode !== 'css' || this.held) this._placeOverlay();
   }
 
   // A hidden DXGI pointer may already be part of the video. Give immediate feedback
   // during motion, then leave only that image. Never synthesize a pointer in games.
   setLocalPosition(x, y) {
-    if (this.mode !== 'css' && this.mode !== 'overlay') return;
+    if (this.held || (this.mode !== 'css' && this.mode !== 'overlay')) return;
     this.revision++;
     const now = performance.now();
     const first = now >= this.localUntil;
@@ -97,8 +119,15 @@ export class CursorRenderer {
     else if (first && !this.visible) this._applyCss();
   }
 
+  /** The computer's pointer is on another display. Nothing hides it there: a mouse over the picture here stays in sight. */
+  setAway() {
+    this.away = true;
+    this.setVisible(false);
+    this._applyCss();
+  }
+
   _show() {
-    if (this.visible) return true;
+    if (this.visible || (this.away && this.mode === 'css' && !this.held)) return true;
     if (this.mode !== 'css' && this.mode !== 'overlay') return false;
     const left = this.localUntil - performance.now();
     if (left <= 0) return false;
@@ -126,7 +155,7 @@ export class CursorRenderer {
 
   _applyCss() {
     if (this.mode === 'watch') { this.layer.style.cursor = 'default'; return; }
-    if (this.mode !== 'css' || !this._show()) { this.layer.style.cursor = 'none'; return; }
+    if (this.mode !== 'css' || this.held || !this._show()) { this.layer.style.cursor = 'none'; return; }
     const s = this.visible && this.current;
     if (!s) { this.layer.style.cursor = 'default'; return; }
     const v = this.viewport;
@@ -161,7 +190,7 @@ export class CursorRenderer {
   }
 
   _placeOverlay() {
-    const show = this.mode !== 'css' && this.positioned && this._show();
+    const show = (this.mode !== 'css' || this.held) && this.positioned && this._show();
     if (this.el.hidden === show) this.el.hidden = !show;
     if (!show) return;
     const v = this.viewport;

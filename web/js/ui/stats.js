@@ -33,13 +33,24 @@ export class StatsOverlay {
       `≈ ${est.toFixed(0)} ms + display`,
       cfg ? `${cfg.codec}  ${cfg.encoder}${cfg.hardware ? '' : ' (software)'}` : '',
       `${s.presenter?.mode || ''}  dropped ${ds.dropped || 0}  queue ${ds.queue || 0}${ds.hw && ds.hw !== 'no-preference' ? '  ' + ds.hw : ''}`,
-      s.audioOn ? `sound  ${s.soundStatus()}${s.prefs.audioPriority ? '  (priority)' : ''}` : '',
+      s.audioOn ? `sound  ${s.soundStatus()}${s.prefs.audioPriority || s.watching ? '  (priority)' : ''}` : '',
       s.audioOn ? soundDetail(s.audio.stats || {}) : '',
+      s.watching ? watchLine(s.presenter?.watchState, ds) : '',
     ];
     this.el.textContent = lines.filter(Boolean).join('\n');
   }
 
   dispose() { clearInterval(this.timer); }
+}
+
+/** A watch stream's clock: how far behind live it plays, what it aims for, and any jumps back to live. */
+function watchLine(w, ds) {
+  if (!w) return 'watching';
+  const parts = [`watching  ${Number.isFinite(w.delayMs) ? `${w.delayMs} ms behind` : 'starting'}`, `target ${w.targetMs}`];
+  if (w.audio) parts.push(`following sound${w.extraMs ? ` +${w.extraMs}` : ''}`);
+  parts.push(`${w.jumps} jump${w.jumps === 1 ? '' : 's'} to live`);
+  if (ds.skipped) parts.push(`${ds.skipped} skipped`);
+  return parts.join('  ');
 }
 
 /** The player's numbers behind the sound line: its target reserve, clock drift and anything it had to smooth over. */

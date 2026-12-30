@@ -19,7 +19,7 @@ export function bundleSource() {
   const body = playout.replace(/^export (?=(const|let|function|class) )/gm, '');
   assert.doesNotMatch(body, /^\s*export\b/m, 'every export of playout.js is a plain declaration');
   const imports = worklet.match(/^import .*$/gm) || [];
-  assert.deepEqual(imports, ["import { Playout, decodePcm24 } from './playout.js';"], 'worklet.js imports only the playout');
+  assert.deepEqual(imports, ["import { Playout, decodePcm24, WATCH_LIMITS } from './playout.js';"], 'worklet.js imports only the playout');
   const proc = worklet.replace(/^import .*\n/m, '');
   return '// GENERATED from playout.js + worklet.js (UPDATE_AUDIO_BUNDLE=1 node --test tests/audio-player.test.mjs): edit those.\n' +
     '// For AudioWorklets that can\'t import modules: Safari 14 (runs worklet scripts as classic scripts) and Firefox\n' +
@@ -77,7 +77,8 @@ function playsExactly(Processor, priority) {
   }
   for (let k = 0; k < 400; k++) { proc.process([], [[L, R]]); for (let i = 0; i < q; i++) if (L[i] !== 0 || R[i] !== 0) got.push(L[i], R[i]); }
   assert.ok(got.length > want.length * 0.9, `played ${got.length / 2} of ${want.length / 2} sound frames`);
-  for (let i = 0; i < got.length; i++) if (got[i] !== want[i]) assert.fail(`sample ${i}: ${got[i]} != ${want[i]}`);
+  // (Without priority the first 3 ms fade in.)
+  for (let i = priority ? 0 : 2 * 144; i < got.length; i++) if (got[i] !== want[i]) assert.fail(`sample ${i}: ${got[i]} != ${want[i]}`);
   const stats = proc.port.sent.filter(m => m.type === 'stats').at(-1)?.stats;
   assert.ok(stats, 'stats every 0.5 s');
   assert.equal(stats.mode, priority ? 'priority' : 'standard');
@@ -118,8 +119,8 @@ test('the worklet takes a decode worker\'s packets only after the main thread\'s
   proc.port.deliver({ type: 'route' });
   ch.deliver({ type: 'pcm', seq: 4, timeUs: 0, codec: 0, ...frames(4) });
   const L = new Float32Array(128), seen = [];
-  for (let k = 0; k < 20; k++) { proc.process([], [[L, new Float32Array(128)]]); for (const v of L) if (v && seen.at(-1) !== v) seen.push(v); }
-  assert.deepEqual(seen.map(v => Math.round(v * 100)), [1, 2, 3, 4], 'in seq order');
+  for (let k = 0; k < 80; k++) { proc.process([], [[L, new Float32Array(128)]]); for (const v of L) { const n = Math.round(v * 100); if (n && seen.at(-1) !== n) seen.push(n); } }
+  assert.deepEqual(seen.slice(0, 4), [1, 2, 3, 4], 'in seq order'); // (then the last dies away)
   proc.port.deliver({ type: 'config', priority: true });
   assert.equal(proc.playout.mode, 'priority');
 });
@@ -280,7 +281,7 @@ test('the player plays lossless without an Opus decoder, falls back to the one-f
   assert.equal(stats.bufferedMs, 120);
   assert.equal(p.stats.bufferedMs, 120);
   p.configure({ priority: false });
-  assert.deepEqual(node.port.sent.at(-1), { type: 'config', priority: false });
+  assert.deepEqual(node.port.sent.at(-1), { type: 'config', priority: false, watch: false });
   p.close();
   assert.equal(p.ctx, null);
   assert.equal(p.stats, null);
@@ -378,4 +379,65 @@ test('with the socket in a worker, the packets go from there to the worklet; wit
   assert.equal(p.socketRouted, false);
   assert.deepEqual(nodes[2].port.sent.map(m => m.type), ['config']);
   p.close();
+});
+
+test('sound a call or another app interrupted goes on at a tap or on coming back, unless muted', async () => {
+  const { AudioPlayer } = await import('../web/js/audio/player.js?interrupted');
+  const p = new AudioPlayer();
+  let resumed = 0;
+  p.ctx = { state: 'interrupted', resume: async () => { resumed++; }, close: async () => {} };
+  p.wake();
+  assert.equal(resumed, 0, 'muted');
+  p.enabled = true;
+  p.wake();
+  p.ctx.state = 'suspended';
+  p.wake();
+  p.ctx.state = 'running';
+  p.wake();
+  assert.equal(resumed, 2);
+  p.close();
+  p.wake();
+});
+
+test('connected again, the sound starts from nothing', async () => {
+  const { AudioPlayer } = await import('../web/js/audio/player.js?again');
+  const p = new AudioPlayer(), port = new Port();
+  p.restart(); // (muted: nothing to do)
+  p.node = { port };
+  p.restart();
+  assert.deepEqual(port.sent, [{ type: 'flush' }]);
+});
+
+test('a context that says it runs but stands still is started again, then replaced', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  t.mock.method(console, 'warn', () => {});
+  const { AudioPlayer } = await import('../web/js/audio/player.js?still');
+  const p = new AudioPlayer(), did = [];
+  const context = () => ({
+    state: 'running', currentTime: 5,
+    async suspend() { did.push('suspend'); }, async resume() { did.push('resume'); }, async close() { did.push('close'); },
+  });
+  const wait = ms => { for (; ms > 0; ms -= 500) t.mock.timers.tick(500); };
+  const look = async () => { p.wake(); p.wake(); wait(3000); await null; await null; };
+  p.unlock = async () => { did.push('new'); p.ctx = context(); };
+  p.ctx = context();
+  p.enabled = true;
+  p.wake();
+  p.ctx.currentTime = 5.7;
+  wait(3000);
+  p.wake();
+  wait(2000);                 // (Bluetooth starting; tapped meanwhile)
+  p.wake();
+  p.ctx.currentTime = 5.8;
+  wait(3000);
+  assert.deepEqual(did, [], 'it moves: nothing to do');
+  await look();
+  assert.deepEqual(did.splice(0), ['suspend', 'resume']);
+  await look();
+  assert.deepEqual(did.splice(0), ['close', 'new']);
+  assert.equal(p.enabled, true);
+  p.wake();
+  p.close();
+  wait(3000);
+  assert.deepEqual(did.splice(0), ['close'], 'muted meanwhile: left alone');
 });

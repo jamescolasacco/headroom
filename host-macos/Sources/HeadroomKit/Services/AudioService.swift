@@ -7,7 +7,8 @@ import ScreenCaptureKit
 
 /// System audio ("what you hear") via ScreenCaptureKit, cut into 10 ms frames, then per viewer: Opus (libopus, see
 /// OpusEncoder) or lossless PCM (signed 24-bit). One capture shared by all viewers; started with the first subscriber,
-/// stopped after the last leaves. Each frame carries the host-clock time of its first sample at capture.
+/// stopped after the last leaves, and started again when it fails, ends or goes quiet meanwhile (SoundWatch). Each frame
+/// carries the host-clock time of its first sample at capture.
 ///
 /// Viewers without audio priority get what they always did: Opus at this computer's bitrate, and after 200 ms of
 /// digital silence nothing at all (the sequence number still advances, so the client sees the gap and re-buffers).
@@ -75,7 +76,12 @@ public final class AudioService: NSObject, SCStreamOutput, SCStreamDelegate {
     private let lock = NSLock()
     private var subscribers: [ObjectIdentifier: Subscriber] = [:]
     private var stream: SCStream?
+    /// The capture whose sound counts: `stream`, or the one about to be. (One that was replaced may still deliver.)
+    private var heard: SCStream?
     private var starting = false
+    private var watch = SoundWatch()
+    private var watchTimer: DispatchSourceTimer?
+    private var lastTrouble: String?
     private let queue = DispatchQueue(label: "headroom.audio", qos: .userInteractive)
     private let videoSink = DispatchQueue(label: "headroom.audio.video", qos: .background)
 
@@ -112,9 +118,55 @@ public final class AudioService: NSObject, SCStreamOutput, SCStreamDelegate {
     public func subscribe(_ owner: AnyObject, format: Format = .standard, _ fn: @escaping (Packet) -> Void) {
         lock.lock()
         subscribers[ObjectIdentifier(owner)] = Subscriber(format: format, fn: fn)
-        let start = subscribers.count == 1
+        if watchTimer == nil {
+            watch = SoundWatch()
+            lastTrouble = nil
+            let t = DispatchSource.makeTimerSource(queue: queue)
+            t.schedule(deadline: .now(), repeating: .milliseconds(250), leeway: .milliseconds(20))
+            t.setEventHandler { [weak self] in self?.check() }
+            watchTimer = t
+            t.resume()
+        }
         lock.unlock()
-        if start { Task { await self.start() } }
+    }
+
+    /// While anyone listens: starts the capture, and starts it again when it needs to be.
+    private func check() {
+        lock.lock()
+        guard !subscribers.isEmpty, !starting, testTimer == nil else { lock.unlock(); return }
+        let quiet = stream
+        switch watch.step(running: quiet != nil, nowMs: Clock.nowMs) {
+        case .none:
+            lock.unlock()
+            return
+        case .replace:
+            stream = nil
+            heard = nil
+            watch.ended(Clock.nowMs)
+            lock.unlock()
+            Log.warn("audio", "macOS has sent no sound for \(SoundWatch.quietMs / 1000) s, not even silence: starting its capture again")
+            if let quiet { retire(quiet) }
+        case .start:
+            lock.unlock()
+            Task { await start() }
+        }
+    }
+
+    /// Stops a capture that isn't wanted any more, and keeps it until that's done.
+    private func retire(_ s: SCStream) {
+        RetiringStreams.retire(s) {
+            try? await withTimeLimit("stopping the sound's capture", 8) { try await s.stopCapture() }
+        }
+    }
+
+    /// The capture couldn't be started, or ended by itself. Said once while it stays the same.
+    private func trouble(_ what: String) {
+        lock.lock()
+        let new = lastTrouble != what
+        lastTrouble = what
+        watch.ended(Clock.nowMs)
+        lock.unlock()
+        if new { Log.warn("audio", what) }
     }
 
     /// A subscriber's format changed (asked for, or stepped down): applies from the next frame.
@@ -130,11 +182,13 @@ public final class AudioService: NSObject, SCStreamOutput, SCStreamDelegate {
         let stop = subscribers.isEmpty
         let s = stop ? stream : nil
         let test = stop ? testTimer : nil
-        if stop { stream = nil; testTimer = nil }
+        if stop {
+            stream = nil; heard = nil; testTimer = nil
+            watchTimer?.cancel(); watchTimer = nil
+        }
         lock.unlock()
         if stop {
-            s?.stopCapture { _ in }
-            if s != nil { Log.info("audio", "system audio capture stopped") }
+            if let s { retire(s); Log.info("audio", "system audio capture stopped") }
             if let test { test.cancel(); Log.info("audio", "test audio stopped") }
             queue.async { [self] in reset() }
         }
@@ -207,12 +261,25 @@ public final class AudioService: NSObject, SCStreamOutput, SCStreamDelegate {
         lock.lock(); starting = false; lock.unlock()
     }
 
-    /// Keeps the started stream if anyone still wants audio.
+    /// The capture that's starting: its sound counts from now on, unless everyone left meanwhile, or it took so long to
+    /// get here that another one plays already.
+    private func expect(_ s: SCStream) -> Bool {
+        lock.withLock {
+            guard !subscribers.isEmpty, stream == nil else { return false }
+            heard = s
+            return true
+        }
+    }
+
+    /// It has started: kept if it's still the one wanted.
     private func adopt(_ s: SCStream) -> Bool {
-        lock.lock(); defer { lock.unlock() }
-        if subscribers.isEmpty { return false }
-        stream = s
-        return true
+        lock.withLock {
+            guard heard === s, !subscribers.isEmpty else { return false }
+            stream = s
+            lastTrouble = nil
+            watch.started(Clock.nowMs)
+            return true
+        }
     }
 
     private func start() async {
@@ -225,50 +292,60 @@ public final class AudioService: NSObject, SCStreamOutput, SCStreamDelegate {
         }
         // Never trigger the system prompt from here: the menu-bar app asks for Screen Recording explicitly.
         guard CGPreflightScreenCaptureAccess() else {
-            Log.warn("audio", "no audio: \(Permissions.screenRecordingHint)")
+            trouble("no audio: \(Permissions.screenRecordingHint)")
             return
         }
         do {
-            let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-            guard let display = content.displays.first else { return }
-            let filter = SCContentFilter(display: display, excludingWindows: [])
-            let cfg = SCStreamConfiguration()
-            cfg.capturesAudio = true
-            cfg.sampleRate = Self.sampleRate
-            cfg.channelCount = Self.channels
-            // Viewing this Mac from itself would capture its own playback: the session turns audio off then,
-            // and our process never plays anything anyway.
-            cfg.excludesCurrentProcessAudio = true
-            // Audio rides on a display stream; keep the video side as cheap as possible.
-            cfg.width = 2
-            cfg.height = 2
-            cfg.minimumFrameInterval = CMTime(value: 1, timescale: 1)
-            cfg.queueDepth = 3
-            let s = SCStream(filter: filter, configuration: cfg, delegate: self)
-            try s.addStreamOutput(self, type: .audio, sampleHandlerQueue: queue)
-            try s.addStreamOutput(self, type: .screen, sampleHandlerQueue: videoSink)
-            try await s.startCapture()
-            guard adopt(s) else { try? await s.stopCapture(); return }
-            Log.info("audio", "system audio capture started (48 kHz stereo)")
+            try await withTimeLimit("starting the sound's capture", 8) { [self] in
+                let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+                guard let display = content.displays.first else { throw NoDisplay() }
+                let cfg = SCStreamConfiguration()
+                cfg.capturesAudio = true
+                cfg.sampleRate = Self.sampleRate
+                cfg.channelCount = Self.channels
+                // Viewing this Mac from itself would capture its own playback: the session turns audio off then,
+                // and our process never plays anything anyway.
+                cfg.excludesCurrentProcessAudio = true
+                // Audio rides on a display stream; keep the video side as cheap as possible.
+                cfg.width = 2
+                cfg.height = 2
+                cfg.minimumFrameInterval = CMTime(value: 1, timescale: 1)
+                cfg.queueDepth = 3
+                let s = SCStream(filter: SCContentFilter(display: display, excludingWindows: []), configuration: cfg, delegate: self)
+                try s.addStreamOutput(self, type: .audio, sampleHandlerQueue: queue)
+                try s.addStreamOutput(self, type: .screen, sampleHandlerQueue: videoSink)
+                guard expect(s) else { return }
+                try await s.startCapture()
+                // Nobody listens any more, or it took so long that another one was started: it must not run on unheard.
+                guard adopt(s) else { retire(s); return }
+                Log.info("audio", "system audio capture started (48 kHz stereo)")
+            }
         } catch {
-            Log.warn("audio", "audio capture unavailable: \(error.localizedDescription)")
+            lock.withLock { if stream == nil { heard = nil } }
+            trouble("audio capture unavailable: \(error is NoDisplay || error is TimeLimitExceeded ? "\(error)" : error.localizedDescription)")
         }
     }
+
+    private struct NoDisplay: Error, CustomStringConvertible { let description = "macOS lists no display (its sound comes with one)" }
 
     public func stream(_ stream: SCStream, didOutputSampleBuffer sb: CMSampleBuffer, of type: SCStreamOutputType) {
         guard type == .audio, sb.isValid else { return }
-        append(sb)
+        let counts = lock.withLock { () -> Bool in
+            guard heard === stream else { return false }
+            watch.heard(Clock.nowMs)
+            return true
+        }
+        if counts { append(sb) }
     }
 
     public func stream(_ stream: SCStream, didStopWithError error: Error) {
-        Log.warn("audio", "audio stream stopped: \(error.localizedDescription)")
-        lock.lock()
-        if self.stream === stream { self.stream = nil }
-        let resume = !subscribers.isEmpty
-        lock.unlock()
-        if resume {
-            DispatchQueue.global().asyncAfter(deadline: .now() + 2) { Task { await self.start() } }
+        let ours = lock.withLock { () -> Bool in
+            guard self.stream === stream else { return false }
+            self.stream = nil
+            heard = nil
+            return true
         }
+        if ours { trouble("audio stream stopped: \(error.localizedDescription)") }
     }
 
     // ------------------------------------------------------------------ captured samples (audio queue)
@@ -293,7 +370,8 @@ public final class AudioService: NSObject, SCStreamOutput, SCStreamDelegate {
         let buffers = UnsafeMutableAudioBufferListPointer(abl)
         let srcChannels = Int(asbd.mChannelsPerFrame)
         let nonInterleaved = (asbd.mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0
-        let firstUs = captureTimeUs(sb, frames: frames)
+        let (firstUs, exact) = captureTimeUs(sb, frames: frames)
+        if exact { fillGap(before: firstUs) }
         pcm.reserveCapacity(pcm.count + frames * 2)
         if nonInterleaved {
             let l = buffers[0].mData?.assumingMemoryBound(to: Float.self)
@@ -312,16 +390,34 @@ public final class AudioService: NSObject, SCStreamOutput, SCStreamDelegate {
         emitFrames()
     }
 
+    /// Sound that never came (the capture was started again, macOS dropped some) keeps its time: as silence, or, when it's
+    /// long, as packets that are missing. Closed up instead, everything after it would be late for good, by as much.
+    private func fillGap(before us: Int64) {
+        guard let next = clock.nextUs, us - next >= 10_000 else { return }
+        let missing = Int((us - next) * Int64(Self.sampleRate) / 1_000_000)
+        if missing <= Self.sampleRate / 2 {
+            pcm.append(contentsOf: repeatElement(0, count: missing * Self.channels))
+            clock.append(frames: missing, firstSampleUs: nil)
+        } else {
+            seq &+= UInt32(clamping: (missing + pcm.count / Self.channels) / Self.frameSamples)
+            pcm.removeAll()
+            clock = SampleClock()
+        }
+        Log.info("audio", "\(missing * 1000 / Self.sampleRate) ms of sound never came")
+    }
+
     /// Host-clock time (Clock.nowUs) of the buffer's first sample. ScreenCaptureKit stamps buffers on the host time
-    /// clock (mach absolute time, which Clock counts too): the buffer's age is host-clock-now minus its presentation
-    /// time. Anything else (no time, or an age that makes no sense) falls back to "the buffer ends now".
-    private func captureTimeUs(_ sb: CMSampleBuffer, frames: Int) -> Int64 {
+    /// clock (mach absolute time, which Clock counts too), so it's converted, never measured against "now": this thread
+    /// being held up in between would look like missing sound (fillGap). Anything else (no time, or an age that makes no
+    /// sense) falls back to "the buffer ends now" (not `exact`).
+    private func captureTimeUs(_ sb: CMSampleBuffer, frames: Int) -> (us: Int64, exact: Bool) {
         let now = Clock.nowUs
         let pts = CMSampleBufferGetPresentationTimeStamp(sb)
         var ageUs: Int64?
-        if pts.isNumeric {
-            let age = CMTimeConvertScale(CMTimeSubtract(CMClockGetTime(CMClockGetHostTimeClock()), pts), timescale: 1_000_000, method: .roundHalfAwayFromZero)
-            if age.isNumeric, age.value > -50_000, age.value < 2_000_000 { ageUs = age.value }
+        let ns = CMTimeConvertScale(pts, timescale: 1_000_000_000, method: .roundHalfAwayFromZero)
+        if ns.isNumeric, ns.value > 0 {
+            let age = now - Clock.us(uptimeNs: ns.value)
+            if age > -50_000, age < 2_000_000 { ageUs = age }
         }
         if !timestampsLogged {
             timestampsLogged = true
@@ -331,7 +427,7 @@ public final class AudioService: NSObject, SCStreamOutput, SCStreamDelegate {
                 Log.warn("audio", "the stream's times aren't on the host clock (\(pts.seconds) s): stamping samples on arrival")
             }
         }
-        return now - (ageUs ?? Int64(frames) * 1_000_000 / Int64(Self.sampleRate))
+        return (now - (ageUs ?? Int64(frames) * 1_000_000 / Int64(Self.sampleRate)), ageUs != nil)
     }
 
     // ------------------------------------------------------------------ frames -> packets (audio queue)
@@ -524,6 +620,44 @@ final class OpusEncoder {
     }
 }
 
+// ---------------------------------------------------------------------------------------------- keeping it going
+
+/// When the sound's capture has to be started (again). macOS can refuse one, end it by itself ("stopped by the system"),
+/// or stop delivering without a word; the sound used to be gone then until everyone had muted it. A capture that works
+/// delivers every 20 ms, silence too (at most 32 ms apart in a measured 20 s). Pure state.
+struct SoundWatch {
+    static let quietMs: Int64 = 2000
+    /// Before the first try after the capture ended, the second, ... and all from the last on.
+    static let waitMs: [Int64] = [0, 500, 1000, 2000, 5000, 10_000]
+    /// Delivering for this long, it works: the next trouble is a first one again.
+    static let goodMs: Int64 = 10_000
+
+    enum Step: Equatable { case none, start, replace }
+
+    private var failures = 0
+    private var nextTryMs: Int64 = 0
+    private var startedMs: Int64 = 0
+    private var heardMs: Int64 = 0
+
+    mutating func started(_ nowMs: Int64) { startedMs = nowMs; heardMs = nowMs }
+
+    mutating func heard(_ nowMs: Int64) {
+        heardMs = nowMs
+        if failures > 0, nowMs - startedMs >= Self.goodMs { failures = 0 }
+    }
+
+    /// It couldn't be started, or it's over.
+    mutating func ended(_ nowMs: Int64) {
+        nextTryMs = nowMs + Self.waitMs[min(failures, Self.waitMs.count - 1)]
+        failures += 1
+    }
+
+    func step(running: Bool, nowMs: Int64) -> Step {
+        if running { return nowMs - heardMs >= Self.quietMs ? .replace : .none }
+        return nowMs >= nextTryMs ? .start : .none
+    }
+}
+
 // ---------------------------------------------------------------------------------------------- sample times
 
 /// Host-clock time of every pending sample, from the times its buffers were captured at (anchors). Frames are
@@ -538,6 +672,9 @@ struct SampleClock {
         if let t = firstSampleUs { anchors.append((framesIn, t)) }
         framesIn += Int64(frames)
     }
+
+    /// When the next sample to come was captured, if none is missing. Nil before the first.
+    var nextUs: Int64? { anchors.last.map { $0.us + (framesIn - $0.frame) * 1_000_000 / Int64(AudioService.sampleRate) } }
 
     /// Host µs of frame `f` (counted from the start): from the latest anchor at or before it, at 48 kHz.
     func timeUs(ofFrame f: Int64) -> Int64 {

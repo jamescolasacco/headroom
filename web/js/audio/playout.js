@@ -2,8 +2,13 @@
 // dependencies: the AudioWorklet runs it, and tools/audio-check.mjs runs the same file in Node, so what the lab
 // measures is exactly what plays. (worklet-bundle.js is a generated copy for worklets that can't import modules.)
 //
-// 'standard' (audio priority off): exactly the old worklet. About 40 ms buffered; when it runs dry, silence until
-//   40 ms is back; past 150 ms the excess is dropped; a gap in the sequence numbers flushes everything.
+// 'standard' (audio priority off): little delay, and as much more as this connection turns out to need. It starts with
+//   60 ms buffered. When it runs dry in the middle of sound, what was late says how much it takes: the target is that
+//   from then on (250 ms at most), so the next packets as late as those cut nothing; after 30 s without a cut it comes
+//   down again, 1 ms a second, and the buffer follows at the next silence. More than 110 ms over the target is dropped,
+//   once, when it has stopped growing (a stall's backlog is all in). A hole in the stream (packets lost, or the host sent
+//   or captured nothing for a moment) keeps its place, as silence; one over 400 ms starts the buffer afresh. A sound
+//   shorter than the target plays too, a little later. Every cut fades out and in over 3 ms: no clicks.
 //
 // 'priority': a steady buffer that rides out the network and both clocks without touching the sound.
 //   - Lateness is measured, not guessed: each packet's arrival on the output clock against its place on the host's
@@ -29,10 +34,19 @@
 //   - An underrun (the reserve was wrong) fades out over 4 ms (a mirrored continuation of what played), waits until
 //     the reserve is back and the fade is done, then fades in; the late packet raises the target for 3 minutes.
 //   - Missing packets (a seq gap) keep their place on the timeline: faded out, silence, faded in. A big backlog is
-//     dropped in silence; only one over 1 s with no silence queued is skipped (crossfaded). A step down from lossless
+//     dropped in silence; only one over 1 s with no silence queued is skipped (crossfaded), once, when what plays next
+//     is here: after a stall the sound waits up to 300 ms for the rest of the backlog. A step down from lossless
 //     to Opus (the link couldn't carry it) sheds what the overload taught and re-bases as the backlog drains. A fresh
 //     Opus decoder's first 120 frames (the hosts' lookahead) are dropped before they get here (feed.js, priority only),
 //     so a switch from lossless joins seamlessly; after that the lookahead is a constant offset in what plays.
+//   - A watch stream (docs/PROTOCOL.md section 7; WATCH_LIMITS) is the clock its picture follows: clock() says which
+//     host moment plays next. It is never more than 500 ms behind (lateness counts up to 380 ms over the 120 ms
+//     floor), a backlog 300 ms over target with no silence at hand is skipped (a jump back to live), and the picture
+//     can ask for more delay (setExtra), which comes like any other target: in silence. catchUp() skips to the target
+//     at once (control was given back: the live stream has no delay to keep). A stall (a packet later than the target
+//     by more than the skip allows) and the burst after it teach nothing: lateness within a second of the last stalled
+//     packet isn't learned, so the stream goes back to its usual delay instead of staying behind for minutes. (Packets
+//     that are all that late for 10 s are no stall: the timing starts again from them.)
 
 export const RATE = 48000;            // the stream's sample rate
 export const FRAMES_PER_PACKET = 480; // seq advances by one per 10 ms frame
@@ -72,7 +86,9 @@ export const PLAYOUT_DEFAULTS = Object.freeze({
   maxRatioPpm: 1500,      // ... never further off than this, ...
   ratioSlewPpm: 10,       // ... changing at most this much per render quantum, ...
   returnPpm: 200,         // ... and hand back to bit-exact at the next whole-sample crossing, this close to 1
-  hardSkipMs: 1000,       // a backlog this far over target with no silence at hand is skipped
+  hardSkipMs: 1000,       // a backlog this far over target with no silence at hand is skipped;
+  backlogMs: 300,         // after running dry, the rest of such a backlog is waited for this long at most
+  maxDelayMs: 0,          // 0, or the most the sound may be behind an on-time packet (a watch stream: 500)
   fadeMs: 4,              // fade out/in around an underrun, a lost stretch or a skip
   maxGapMs: 1000,         // a seq gap up to this long keeps its place on the timeline
   resetMs: 60,            // a packet this much earlier than any before resets the timing (the output clock stood still)
@@ -84,11 +100,23 @@ export const PLAYOUT_DEFAULTS = Object.freeze({
   maxDriftPpm: 1000,
 });
 
+/** A watch stream's limits (docs/PROTOCOL.md section 7): near live, in step with its picture. */
+export const WATCH_LIMITS = Object.freeze({ maxDelayMs: 500, maxJitterMs: 380, hardSkipMs: 300 });
+
 const SOUND = 0, SILENCE = 1, MISSING = 2;
 const BUFFERING = 0, PLAYING = 1;
 
-// The old worklet's numbers (standard mode).
-const STD_TARGET = 48000 * 0.04, STD_MAX = 48000 * 0.15, STD_CAP = 48000 * 2;
+// Standard mode, in frames.
+const STD_TARGET = 48000 * 0.06, STD_TARGET_MAX = 48000 * 0.25, STD_OVER = 48000 * 0.11, STD_CAP = 48000 * 2;
+const STD_MARGIN = 480;              // added to how late a packet came
+const STD_CALM = 48000 * 30;         // after this long without a cut, the target comes down ...
+const STD_CALM_STEP = 48;            // ... by this much a second
+const STD_GROWN = 48000 * 0.1;       // a backlog that hasn't grown for this long is all in (or it's a second already)
+const STD_HOLE_MAX = 48000 * 0.4;    // a hole up to this long keeps its place (longer than the buffer ever is)
+const STD_PAUSE = 48000 * 0.015;     // the host's times say so far apart: it captured nothing in between
+const STD_AGAIN = 960;               // after a cut, sound goes on with this much at least (see _pushStandard)
+const STD_LEVEL_FALL = 24;           // how fast a buffer that isn't as full as it was is noticed, per packet
+const STD_FADE = 144;
 
 // The resampler's kernel covers input frames rd - HALF + 1 ... rd + HALF.
 const HALF = 32, TAPS = 2 * HALF, PHASES = 512, BETA = 10;
@@ -317,7 +345,44 @@ export class Playout {
     this.outPos = 0;
     this.t = 0;
     this.h = { rx: HASH_START, rxFrames: 0, consumed: HASH_START, consumedFrames: 0, played: HASH_START, playedFrames: 0, output: HASH_START, outputFrames: 0 };
+    this.extraFrames = 0; // more delay its picture asked for (setExtra)
+    this.skipNow = false;
     if (this.priority) this._initPriority(); else this._initStandard();
+  }
+
+  /** A watch stream's limits (WATCH_LIMITS) or none (null: as PLAYOUT_DEFAULTS), at once and without a gap. */
+  setLimits(limits) {
+    for (const k of Object.keys(WATCH_LIMITS)) this.opts[k] = limits?.[k] ?? PLAYOUT_DEFAULTS[k];
+    if (!this.priority) return;
+    const f = ms => Math.round(ms * RATE / 1000), o = this.opts;
+    Object.assign(this.c, { maxJitter: f(o.maxJitterMs), hardSkip: f(o.hardSkipMs), maxDelay: f(o.maxDelayMs) });
+  }
+
+  /** The picture needs this much more delay than the sound's own target (ms): taken in silence, like any target. */
+  setExtra(ms) {
+    this.extraFrames = Math.max(0, Math.round((ms || 0) * RATE / 1000));
+  }
+
+  /** Back to the target at once (crossfaded), whatever is playing: the next quantum skips any backlog over it. */
+  catchUp() {
+    this.skipNow = true;
+  }
+
+  /**
+   * The playout clock: the host moment (µs, the packets' timeUs) of the next frame to play, and whether it plays
+   * (false: the buffer ran dry and waits for packets; the clock stands still). Null before any packet with a time.
+   */
+  clock() {
+    if (!this.priority) return null;
+    this._seek();
+    const s = this.segs[this.head];
+    let us = null;
+    if (s && this.rd < s.end) { if (s.us !== null) us = s.us + (this.rd - s.start + this.frac) * 1e6 / RATE; }
+    else {
+      const last = this.segs[this.segs.length - 1];
+      if (last && last.us !== null) us = last.us + (last.end - last.start) * 1e6 / RATE;
+    }
+    return us === null ? null : { hostUs: us, playing: this.state === PLAYING };
   }
 
   get mode() { return this.priority ? 'priority' : 'standard'; }
@@ -379,21 +444,21 @@ export class Playout {
   /** Back to empty (muted), as the old worklet's flush. */
   flush() {
     if (this.priority) this._initPriority();
-    else { this.sread = this.swrite; this.sbuffering = true; this.flushes++; }
+    else this._restartStandard();
   }
 
   stats() {
     const ms = f => Math.round(f * 10000 / RATE) / 10;
     const s = this.priority ? this._statsPriority(ms) : {
       mode: 'standard', playing: !this.sbuffering, codec: this.codec, packets: this.packets,
-      bufferedMs: ms(this.swrite - this.sread), targetMs: 40, underruns: this.underruns, concealedMs: 0,
-      droppedMs: ms(this.dropped), insertedMs: 0, skippedMs: 0, resampledMs: 0, driftPpm: null, flushes: this.flushes,
+      bufferedMs: ms(this.swrite - this.sread), targetMs: ms(this.starget), underruns: this.underruns, concealedMs: ms(this.concealed),
+      droppedMs: ms(this.dropped), insertedMs: 0, skips: this.skips, skippedMs: 0, resampledMs: 0, driftPpm: null, flushes: this.flushes,
     };
     if (this.hashes) s.hashes = { ...this.h };
     return s;
   }
 
-  // ======================================================================================== standard (the old worklet)
+  // ======================================================================================== standard
 
   _initStandard() {
     this.sl = new Float32Array(STD_CAP);
@@ -401,44 +466,162 @@ export class Playout {
     this.sread = 0;
     this.swrite = 0;
     this.sbuffering = true;
+    this.sagain = 0;           // ... after a cut: until it holds this much (0: the target)
+    this.sfirst = 0;           // output frame at which the first packet waiting came
+    this.slevel = 0;           // how full the buffer has lately been when a packet had just come in good time
+    this.sover = 0;            // the most the buffer has been over its target since it's too much, ...
+    this.sgrew = 0;            // ... and the output frame at which it last grew
     this.slastSeq = 0;
-    this.splayed = false;
+    this.slastUs = NaN;        // when the host will have captured the packet after the last, if nothing pauses
+    this.squiet = true;        // the last packet was silent
+    this.starget = STD_TARGET;
+    this.scalm = 0;            // output frame of the last cut, or of the last step down
+    this.sdry = -1;            // output frame at which the buffer ran dry
+    this.sfade = 0;            // frames of the fade-in played so far (unmuting joins in the middle of sound)
+    this.stail = STD_FADE;     // ... and of what played last before a break dying away
+    this.stailL = 0; this.stailR = 0;
+    this.slastL = 0; this.slastR = 0; // the last frame played
     this.underruns = 0;
+    this.concealed = 0;
     this.dropped = 0;
     this.flushes = 0;
+    this.skips = 0;
+  }
+
+  /** Empty, and buffering again. */
+  _restartStandard() {
+    this.sread = this.swrite;
+    this._cutStandard();
+    this.flushes++;
+  }
+
+  /** What plays next doesn't follow from what played last: that dies away while the new comes up. */
+  _breakStandard() {
+    this.stailL = this.slastL;
+    this.stailR = this.slastR;
+    this.stail = this.sfade = 0;
+  }
+
+  /** No more to play for now. */
+  _cutStandard() {
+    if (!this.sbuffering) this._breakStandard();
+    this.sbuffering = true;
+    this.sagain = 0;
   }
 
   _pushStandard(p, silence, frames, left, right) {
-    // As the old player did: a seq that isn't the next one (the host sends nothing in silence) re-buffers.
+    let peak = 0;
+    if (!silence) for (let i = 0; i < frames; i++) peak = Math.max(peak, Math.abs(left[i]), Math.abs(right[i]));
+    // The hole before this packet, in frames: packets lost, or not sent (the Mac sends nothing in a long silence), or
+    // nothing captured (Windows, while no app plays: its seq goes on as if nothing had happened, its times don't).
+    const apart = (p.timeUs - this.slastUs) * RATE / 1e6; // (NaN without times)
+    let hole = apart > STD_PAUSE ? Math.round(apart) : 0, paused = hole > 0;
     if (typeof p.seq === 'number') {
-      if (p.seq !== this.slastSeq + 1 && this.slastSeq !== 0) { this.sread = this.swrite; this.sbuffering = true; this.flushes++; }
+      const gap = this.slastSeq === 0 ? 0 : (p.seq - this.slastSeq - 1) | 0;
+      if (gap) { hole = gap * FRAMES_PER_PACKET; paused = false; }
       this.slastSeq = p.seq;
     }
+    const follows = !hole;
+    if (hole < 0 || hole > STD_HOLE_MAX) { this._restartStandard(); hole = 0; } // (< 0: the host's numbers began again)
+    if (this.sdry >= 0) { // the first packet since the buffer ran dry
+      const dry = this.outPos - this.sdry;
+      this.sdry = -1;
+      if (!this.squiet && !paused) { // in the middle of sound
+        this.underruns++;
+        this.concealed += dry;
+        this.scalm = this.outPos;
+        if (follows && dry < RATE) {
+          // It came this much later than packets do in good time, and that is what the buffer has to hold. After a stall
+          // the next ones come sooner again and fill it: waiting for that would only lengthen the hole. But a buffer that
+          // was no longer full (the clocks drift apart) fills by waiting only, or it would run dry again and again.
+          const late = this.slevel + dry;
+          this.starget = Math.min(STD_TARGET_MAX, Math.max(this.starget, late + STD_MARGIN));
+          this.sagain = Math.max(STD_AGAIN, this.starget - late + STD_MARGIN);
+        }
+      }
+      hole = Math.max(0, hole - dry); // (that much of it has passed)
+    }
+    const waiting = this.swrite - this.sread;
+    // A pause, known by the host's times alone: they can jitter too (a sound device without times of its own), but then
+    // the buffer is as full as ever, and nothing is put into the sound.
+    if (paused && waiting + frames > this.starget - FRAMES_PER_PACKET) hole = 0;
+    if (this.squiet) hole = Math.min(hole, Math.max(0, this.starget - waiting)); // a silence can be shorter: back to the target
+    if (this.sbuffering && !waiting) {
+      this.sfirst = this.outPos;
+      if (this.squiet && this.packets > 1) this.sfade = STD_FADE; // sound that starts after silence starts as it is
+    }
+    if (hole) {
+      // What came before dies away into it (unless it has, as the buffer ran dry), and what comes after fades in.
+      const last = (this.swrite + STD_CAP - 1) % STD_CAP, gone = this.sbuffering && !waiting;
+      const l = gone ? 0 : this.sl[last], r = gone ? 0 : this.sr[last];
+      for (let i = 0; i < hole; i++) {
+        const idx = (this.swrite + i) % STD_CAP, k = i < STD_FADE ? 1 - (i + 1) / (STD_FADE + 1) : 0;
+        this.sl[idx] = l * k;
+        this.sr[idx] = r * k;
+      }
+      this.swrite += hole;
+      if (!this.squiet && !paused) this.concealed += hole;
+    }
+    const fade = hole && !this.squiet ? STD_FADE : 0;
     for (let i = 0; i < frames; i++) {
-      const idx = (this.swrite + i) % STD_CAP;
-      this.sl[idx] = silence ? 0 : left[i];
-      this.sr[idx] = silence ? 0 : right[i];
+      const idx = (this.swrite + i) % STD_CAP, k = i < fade ? (i + 1) / (STD_FADE + 1) : 1;
+      const l = silence ? 0 : left[i] * k, r = silence ? 0 : right[i] * k;
+      this.sl[idx] = l - l === 0 ? l : 0; // never NaN or Infinity out
+      this.sr[idx] = r - r === 0 ? r : 0;
     }
     this.swrite += frames;
-    if (this.swrite - this.sread > STD_MAX) { this.dropped += this.swrite - this.sread - STD_TARGET; this.sread = this.swrite - STD_TARGET; }
-    if (this.sbuffering && this.swrite - this.sread >= STD_TARGET) this.sbuffering = false;
+    this.squiet = peak < this.opts.quietLevel;
+    this.slastUs = p.timeUs + frames * 1e6 / RATE;
+    const over = this.swrite - this.sread - this.starget;
+    if (over <= STD_OVER) this.sover = 0;
+    else if (over > this.sover) { this.sover = over; this.sgrew = this.outPos; }
+    if (this.sover && (this.outPos - this.sgrew > STD_GROWN || over > RATE)) {
+      if (!this.sbuffering) this._breakStandard();
+      this.sread += over;
+      this.dropped += over;
+      this.skips++;
+      this.sover = 0;
+      this.slevel = 0;
+    }
+    const level = this.swrite - this.sread;
+    if (this.sbuffering && level >= (this.sagain || this.starget)) this._startStandard();
+    if (!this.sbuffering) this.slevel = Math.max(level, this.slevel - STD_LEVEL_FALL);
+  }
+
+  _startStandard() {
+    this.sbuffering = false;
+    this.sagain = 0;
+    this.slevel = 0;
   }
 
   _renderStandard(outL, outR, n) {
-    if (this.sbuffering || this.swrite - this.sread < n) {
-      if (!this.sbuffering && this.splayed) this.underruns++;
-      this.sbuffering = true;
-      outL.fill(0);
-      outR.fill(0);
-      return;
+    if (this.outPos - this.scalm > STD_CALM && this.starget > STD_TARGET) {
+      this.starget = Math.max(STD_TARGET, this.starget - STD_CALM_STEP);
+      this.scalm += RATE;
     }
+    // A sound too short to fill the buffer, and nothing after it.
+    if (this.sbuffering && this.swrite > this.sread && this.outPos - this.sfirst > this.starget + STD_TARGET) this._startStandard();
+    const have = this.sbuffering ? 0 : Math.min(n, this.swrite - this.sread);
     for (let i = 0; i < n; i++) {
-      const idx = (this.sread + i) % STD_CAP;
-      outL[i] = this.sl[idx];
-      outR[i] = this.sr[idx];
+      let l = 0, r = 0;
+      if (i < have) {
+        const idx = (this.sread + i) % STD_CAP, k = this.sfade < STD_FADE ? ++this.sfade / (STD_FADE + 1) : 1;
+        l = this.sl[idx] * k;
+        r = this.sr[idx] * k;
+      } else if (!this.sbuffering) { // dry
+        this._cutStandard();
+        this.sdry = this.outPos + have;
+      }
+      if (this.stail < STD_FADE) {
+        const k = 1 - ++this.stail / (STD_FADE + 1);
+        l += this.stailL * k;
+        r += this.stailR * k;
+      }
+      outL[i] = this.slastL = l;
+      outR[i] = this.slastR = r;
     }
-    this.sread += n;
-    this.splayed = true;
+    this.sread += have;
+    if (this.sagain) this.concealed += n; // (still waiting after a cut)
   }
 
   // ======================================================================================== priority
@@ -479,6 +662,9 @@ export class Playout {
     this.penalty = 0;
     this.startupPenalty = 0;
     this.lastUnderrun = -Infinity;
+    this.stallUntil = -Infinity; // a watch stream's stall and its burst: not learned until then ...
+    this.stallFrom = 0;          // ... since it began
+    this.penaltyBefore = null;   // the underruns' extra reserve before the latest run of them
     this.c = { // in frames
       floor: f(o.floorMs), start: f(o.startMs), guard: f(o.guardMs), marginMax: f(o.jitterMarginMaxMs), maxJitter: f(o.maxJitterMs), prove: f(o.proveMs),
       penalty: f(o.penaltyMs), penaltyMax: f(o.penaltyMaxMs), penaltyDecay: 1 / o.penaltyDecayMs,
@@ -486,7 +672,9 @@ export class Playout {
       minSlack: f(o.minSlackMs), bandLow: f(o.bandLowMs), bandHigh: f(o.bandHighMs), rest: f(o.restMs),
       maxCorr: o.maxCorrectionPpm * 1e-6, maxDev: o.maxRatioPpm * 1e-6, slew: o.ratioSlewPpm * 1e-6, returnDev: o.returnPpm * 1e-6,
       hardSkip: f(o.hardSkipMs), maxGap: Math.round(o.maxGapMs / 10), reset: f(o.resetMs), rebase: f(5),
+      maxDelay: f(o.maxDelayMs), backlog: f(o.backlogMs), startupMax: f(o.startupMaxMs),
     };
+    this.backlogAt = null;       // since when the rest of a backlog is waited for
     this.geff = Math.max(this.c.start, this.c.floor);
     this.dmax = 0; this.dnow = 0;
     this.excess = -Infinity;
@@ -545,7 +733,8 @@ export class Playout {
       this.lost += gap;
       if (gap <= this.c.maxGap && this.wr > this.rd) {
         // Missing ahead of what plays: keep its place (concealed when it plays).
-        this._append(MISSING, hp - gap * FRAMES_PER_PACKET, gap * FRAMES_PER_PACKET, null, null, false, seq - gap, false);
+        this._append(MISSING, hp - gap * FRAMES_PER_PACKET, gap * FRAMES_PER_PACKET, null, null, false, seq - gap, false,
+          typeof p.timeUs === 'number' ? p.timeUs - gap * 10000 : null);
         this._event('lost', { seq: seq - gap, frames: gap * FRAMES_PER_PACKET });
       } else {
         // Nothing queued to keep a place behind, or too long to keep: playback goes straight on (crossfaded).
@@ -587,7 +776,23 @@ export class Playout {
       this._event('reset', { seq });
     }
     if (this.anchorT === null) this.anchorT = now;
-    if (!frozen) a.add(hp, d);
+    // A watch stream: a stalled packet, and the burst behind it, aren't the path's jitter (it jumps to live instead).
+    if (this.c.maxDelay && a.count && !frozen && t - a.minT > this.geff + this.c.hardSkip) {
+      if (!(now < this.stallUntil)) {
+        this.stallFrom = now;
+        // (Its underruns weren't the reserve being wrong either: their extra reserve goes.)
+        if (this.penaltyBefore !== null) this.penalty = Math.min(this.penalty, this.penaltyBefore);
+      }
+      this.stallUntil = now + RATE;
+      if (now - this.stallFrom > this.c.startupMax) { // it goes on and on: that is how things are now, timed afresh from here
+        a.reset();
+        this.anchorT = now;
+        this.stallUntil = -Infinity;
+        this.resets++;
+        this._event('reset', { seq });
+      }
+    }
+    if (!frozen && !(now < this.stallUntil)) a.add(hp, d);
     if (hp > this.newestHp) this.newestHp = hp;
     if (!frames) return; // all of it was a decoder's lookahead
     let kind = SILENCE, quiet = true;
@@ -603,7 +808,8 @@ export class Playout {
     // What a fresh Opus decoder dropped (its lookahead) was the start of this 10 ms: the rest sits after it. The
     // sound joins what played before seamlessly; the timeline is that much shorter (re-centred in silence).
     const trim = !silence && p.trim > 0 ? Math.min(p.trim, FRAMES_PER_PACKET) : 0;
-    this._append(kind, hp + trim, frames, kind === SOUND ? left : null, kind === SOUND ? right : null, quiet, seq, jump);
+    const us = typeof p.timeUs === 'number' ? p.timeUs + trim * 1e6 / RATE : null;
+    this._append(kind, hp + trim, frames, kind === SOUND ? left : null, kind === SOUND ? right : null, quiet, seq, jump, us);
   }
 
   _endIdx() {
@@ -611,7 +817,7 @@ export class Playout {
     return last ? Math.ceil((last.hp + (last.end - last.start)) / FRAMES_PER_PACKET) : 0;
   }
 
-  _append(kind, hp, frames, left, right, quiet, seq, jump) {
+  _append(kind, hp, frames, left, right, quiet, seq, jump, us = null) {
     // Room: HIST frames stay behind the read position for the fades and the resampler.
     const over = this.wr + frames - (this.rd - HIST) - this.cap;
     if (over > 0) this._discard(over);
@@ -626,7 +832,7 @@ export class Playout {
       for (let i = 0; i < frames; i++) { const j = (start + i) & mask; L[j] = 0; R[j] = 0; }
     }
     this.wr += frames;
-    this.segs.push({ start, end: start + frames, hp, kind, seq, quiet, jump, entered: false });
+    this.segs.push({ start, end: start + frames, hp, kind, seq, quiet, jump, entered: false, us });
   }
 
   /** The queue is full (the output stopped while packets kept coming): the oldest go. */
@@ -696,7 +902,9 @@ export class Playout {
       const extra = Math.max(0, c.start - c.guard - margin - span) * Math.max(0, 1 - tObs / c.prove);
       this.dmax = Math.max(a.minT + span, a.recentT()); // old lateness is capped, today's isn't
       // The reserve ahead of the latest packet, and the floor ahead of an on-time one (jitter already counts toward it).
-      this.geff = Math.max(c.guard + margin + this.penalty + extra, c.floor - (this.dmax - a.minT));
+      this.geff = Math.max(c.guard + margin + this.penalty + extra, c.floor - (this.dmax - a.minT)) + this.extraFrames;
+      // A watch stream is never further behind than its limit (the jitter it counts is capped to fit under it).
+      if (c.maxDelay) this.geff = Math.max(c.guard, Math.min(this.geff, c.maxDelay - (this.dmax - a.minT)));
       this.dnow = this.dmax - a.eps * (this.newestHp + FRAMES_PER_PACKET);
     }
     this._recompute();
@@ -718,14 +926,15 @@ export class Playout {
       if (++spins > 4 * n + 64) { outL.fill(0, i); outR.fill(0, i); break; } // never spin in the audio thread
       if (this.state === BUFFERING) {
         // Back once the reserve is there and any fade-out has finished (a fade never mixes two places in the sound).
-        if (this.wr > this.rd && this.excess >= 0 && this.contPos >= this.F) { this._resume(); continue; }
+        if (this.wr > this.rd && this.excess >= 0 && this.contPos >= this.F && !this._backlogComing()) { this._resume(); continue; }
         this._idle(outL, outR, i, n - i);
         i = n;
         continue;
       }
       this._seek();
       const seg = this.segs[this.head];
-      if (this.rs && this.wr - this.rd <= HALF) this._stopResampling(); // too little ahead for the kernel: play it as it is
+      // Too little ahead for the kernel: play it as it is. And a backlog to skip (_sound) isn't for the resampler.
+      if (this.rs && (this.wr - this.rd <= HALF || (this.excess > this.c.hardSkip && this._skippable() && !this._silenceQueued()))) this._stopResampling();
       if (!seg || this.rd >= this.wr) { this._dry(); continue; }
       if (!seg.entered && this.rd <= seg.start) { this._enter(seg); continue; }
       let k;
@@ -772,6 +981,7 @@ export class Playout {
   _dry() {
     if (this.lastKind === SOUND && !this.lastQuiet) {
       this.underruns++;
+      if (this.penaltyBefore === null || this.t - this.lastUnderrun > 2 * RATE) this.penaltyBefore = this.penalty;
       this.lastUnderrun = this.t;
       const add = Math.min(this.c.penaltyMax, this.penalty + this.c.penalty) - this.penalty;
       this.penalty += add;
@@ -787,8 +997,22 @@ export class Playout {
     this.state = BUFFERING;
   }
 
+  /** What a skip would go to is here, with a little behind it. */
+  _skippable() { return this.wr - this.rd > this.excess + this.c.guard; }
+
+  /**
+   * Dry, and what comes in now is so late that it will be skipped, but the rest of it isn't here yet: going on would
+   * play a few ms, skip all there is and run dry again, packet after packet. The rest is waited for, a moment.
+   */
+  _backlogComing() {
+    if (!(this.excess > this.c.hardSkip) || this._skippable()) return false;
+    if (this.backlogAt === null) this.backlogAt = this.t;
+    return this.t - this.backlogAt < this.c.backlog;
+  }
+
   _resume() {
     this.state = PLAYING;
+    this.backlogAt = null;
     this.geffRun = this.geff; this.dmaxRun = this.dmax; // on target now
     if (!this.started) { this.started = true; this._event('start', { buffered: this.wr - this.rd }); }
     if (this.concealing) { this._event('conceal', { frames: this.episode }); this.concealing = false; }
@@ -812,9 +1036,12 @@ export class Playout {
   /** Sound, bit-exact: straight copies (faded in after a cut). */
   _sound(outL, outR, i, k, seg) {
     const c = this.c, E = this.excess;
-    // A backlog over a second with no silence queued to drop it in: skip to the target (crossfaded).
-    if (E > c.hardSkip && !this._silenceQueued()) {
-      const n = Math.min(Math.floor(E), this.wr - this.rd - 1);
+    // A backlog over a second (a watch stream: 300 ms) with no silence queued to drop it in: skip to the target
+    // (crossfaded), as soon as that is here. And after catchUp(), whatever the delay, silence or not.
+    if (E <= 0) this.skipNow = false;
+    if ((this.skipNow || (E > c.hardSkip && !this._silenceQueued())) && this._skippable()) {
+      this.skipNow = false;
+      const n = Math.floor(E);
       if (n > 0) {
         this._consumeHashes(this.rd, n);
         if (!this.lastQuiet || this.lastKind !== SOUND) this._cut(); else this.interrupted = true;
@@ -835,7 +1062,7 @@ export class Playout {
     // a target that came down meanwhile (the start reserve): that waits for silence, where it costs nothing.
     // (Filling also waits 10 s after an underrun: falling that fast is the network, which 1000 ppm can't outrun.)
     const fill = this._excessDown() < -this._lowBand() && this.t - this.lastUnderrun > 10 * this.outRate;
-    const goal = fill ? 1 : this._excessUp() > c.bandHigh ? -1 : this.rr !== 1 ? 1 : 0;
+    const goal = fill ? 1 : this._excessUp() > c.bandHigh && E <= c.hardSkip ? -1 : this.rr !== 1 ? 1 : 0;
     if (goal && this.wr - this.rd > HALF && (this.rd - HALF + 1 >= this.contiguous || this.rr !== 1)) {
       this.rs = true;
       this.rsGoal = goal;
@@ -1078,6 +1305,8 @@ export class Playout {
       lost: this.lost,
       late: this.late,
       resets: this.resets,
+      extraMs: ms(this.extraFrames),
+      maxDelayMs: this.opts.maxDelayMs,
     };
   }
 }

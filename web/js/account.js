@@ -7,6 +7,9 @@ const KEY = 'headroom.account.v2';
 // the old address (in Headroom Viewer) keeps working at the new one.
 const OLD_SERVER = 'https://relay.colasac.co', NEW_SERVER = 'https://headroom.colasac.co';
 
+/** Whether a `storage` event (another tab) is about the account: signed in or out there, or its devices. */
+export const isAccountEvent = e => e.key === KEY || e.key === null;
+
 export function loadAccount() {
   let a;
   try { a = JSON.parse(localStorage.getItem(KEY) || 'null'); } catch { return null; }

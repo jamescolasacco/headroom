@@ -31,7 +31,7 @@ function fixture(t) {
   layer.setPointerCapture = () => {};
   const ctx = {
     layer, conn: { sendBinary: data => packets.push(decode(data)) },
-    viewport: { toRemote: (x, y) => ({ nx: x / 1000, ny: y / 1000 }), srcW: 1000, srcH: 1000, scale: 1,
+    viewport: { toRemote: (x, y) => ({ x: x / 1000, y: y / 1000, nx: Math.min(1, Math.max(0, x / 1000)), ny: Math.min(1, Math.max(0, y / 1000)) }), srcW: 1000, srcH: 1000, scale: 1,
       pinch: (...args) => local.push(args), fromRemote: (x, y) => ({ x: x * 1000, y: y * 1000 }), follow() {} },
     keyboard: { down: new Set(), physicalControls: new Set(), prepareClick() {} },
     cursor: { setMode() {}, setPosition() {}, normalized: { nx: 0.5, ny: 0.5 } },
@@ -309,4 +309,19 @@ test('a pinch outside the remote screen (toolbar, overlay, the opening transitio
   assert.ok(wheel({ ctrlKey: true }).defaultPrevented);
   assert.ok(!wheel({}).defaultPrevented, 'scrolling the page\'s own panels stays theirs');
   assert.deepEqual(packets, []);
+});
+
+test('a drag goes on past the edge of the picture, for a knob that holds the pointer in place', t => {
+  const { fire, packets } = fixture(t);
+  fire('pointermove', { clientX: 300, clientY: 20 });
+  fire('pointermove', { clientX: 300, clientY: -30 });       // no button: the edge
+  fire('pointerdown', { buttons: 1, clientX: 300, clientY: 20 });
+  packets.length = 0;
+  let now = performance.now();
+  t.mock.method(performance, 'now', () => now += 20);
+  fire('pointermove', { buttons: 1, clientX: 300, clientY: -60 });
+  fire('pointermove', { buttons: 1, clientX: 1400, clientY: -90 });
+  fire('pointerup', { clientX: 1400, clientY: -100 });
+  fire('pointermove', { clientX: 1400, clientY: -100 });
+  assert.deepEqual(packets, [['at', 300, -60], ['at', 1400, -90], ['at', 1400, -100], ['button', 0, 0], ['at', 1000, 0]]);
 });
