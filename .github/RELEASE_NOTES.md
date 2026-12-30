@@ -1,5 +1,17 @@
 Remote desktop for your own computers, and quick help with a code: **Headroom Server** on the computer you want to reach; **Headroom Viewer**, any browser, or an iPhone/iPad on the device you use.
 
+## New in 0.4.17
+
+- **A Mac's screen that stopped updating.** After running for days, a Mac could send one picture when you connected and then nothing until Headroom Server was restarted. It now notices, and starts the screen capture again, or itself if that isn't enough.
+- **Knobs and sliders in music apps.** Some apps put the pointer back after every movement of a knob, and a small drag ran away or kept going the wrong way. A drag there now turns the knob as far as you move, and the pointer stays at the knob.
+- **Steadier sound.** The sound keeps as much in reserve as your connection needs, instead of a fixed amount, and a cut fades instead of clicking. After a connection stall there's one gap, not a stutter. Sound that couldn't start on the computer is tried again by itself.
+- **The pointer.** Your mouse stays in sight while the computer's pointer is on another display, and no longer jumps back or freezes after a drag.
+- **View-only sessions play in sync.** Someone who can only watch gets picture, sound and pointer together, a fraction of a second behind live, like a stream in a call. Giving them control makes the session instant again.
+- **Scrolling and the keyboard on phones.** A flick keeps its speed when the page is busy. The picture keeps its size when the keyboard comes up or the phone turns, and forms no longer open the keyboard by themselves.
+- **Reconnecting and signing in.** A page that slept checks its connection at once, the display you chose is kept, and a code that stopped working says so. Signing out in one tab signs out the others.
+
+**Updating:** both apps update themselves (**Restart to update**). The screen, knob and sound fixes need 0.4.17 on the computer you connect to. On your own Headroom server, `git pull` and run `tools/install-account-server-linux.sh` again for the website's part.
+
 ## New in 0.4.16
 
 - **A more responsive pointer.** Mouse movement goes straight to the computer when the connection is clear. The viewer keeps a local pointer moving under your finger even if Windows hasn't sent a cursor image yet. Late updates no longer undo a newer gesture.
