@@ -1,7 +1,7 @@
 // System audio. Packets (connection.js) carry a codec: 0 Opus (WebCodecs' AudioDecoder), 1 24-bit PCM, 2 silence;
 // PCM and silence need no decoder, so lossless plays even where Opus can't be decoded. Everything ends up in the
-// AudioWorklet (worklet.js), which plays what playout.js decides: exactly as before with audio priority off, a steady
-// drift-proof buffer with it on.
+// AudioWorklet (worklet.js), which plays what playout.js decides: with little delay, and as much more as the connection
+// turns out to need, with audio priority off; a steady drift-proof buffer with it on.
 // The AudioContext must be created/resumed inside a user gesture (iOS), so unlock() is called from the toolbar's
 // Unmute tap, and close() (Mute) lets go of the device's audio. navigator.audioSession 'playback' makes iOS
 // ignore the silent switch.
@@ -116,13 +116,46 @@ export class AudioPlayer extends EventTarget {
     return this.ready;
   }
 
+  /** Connected again: what comes now is another stream. How late the last one's packets were says nothing about it. */
+  restart() {
+    this.node?.port.postMessage({ type: 'flush' });
+  }
+
   /**
    * A tap, or the page is back: sound the browser stopped goes on. Safari's state after a call, Siri or another app's
    * sound is 'interrupted'; it often recovers by itself, but not always. (Packets don't do this for an interrupted
    * one: that would take the sound back from the other app again and again.)
    */
   wake() {
-    if (this.enabled && (this.ctx?.state === 'suspended' || this.ctx?.state === 'interrupted')) this.ctx.resume().catch(() => { });
+    const ctx = this.ctx;
+    if (!this.enabled || !ctx) return;
+    if (ctx.state === 'suspended' || ctx.state === 'interrupted') ctx.resume().catch(() => { });
+    else if (ctx.state === 'running' && !this._stillTimer) this._checkMoving(ctx);
+  }
+
+  /**
+   * After a call or a change of speaker, Safari's context can say 'running' and stand still, for good. Stopped and
+   * started it usually moves again; if it was that already and still stands, a new one takes its place. Bluetooth takes
+   * a second or two to start, and starting it over would only make that longer: so it has 3 s, looked at one by one (a
+   * page that was asleep meanwhile gets one look, not all of them at once).
+   */
+  _checkMoving(ctx, from = ctx.currentTime, looks = 6) {
+    this._stillTimer = setTimeout(() => {
+      this._stillTimer = 0;
+      if (ctx !== this.ctx || !this.enabled || ctx.state !== 'running') return;
+      if (ctx.currentTime !== from) { this._restarted = false; return; }
+      if (looks > 1) { this._checkMoving(ctx, from, looks - 1); return; }
+      console.warn(`[audio] the sound stands still: ${this._restarted ? 'a new context' : 'started again'}`);
+      if (!this._restarted) {
+        this._restarted = true;
+        const resume = () => { if (ctx === this.ctx && this.enabled) ctx.resume().catch(() => { }); };
+        ctx.suspend().then(resume, resume);
+        return;
+      }
+      this.close();
+      this.unlock().catch(() => { }); // (not in a tap: if the browser wants one, the next starts it)
+      this.setEnabled(true);
+    }, 500);
   }
 
   /** Sets up `ctx`, unless it was closed meanwhile (muted again before it was ready). */
@@ -337,6 +370,9 @@ export class AudioPlayer extends EventTarget {
     this._noDecodeWorker = false;
     clearTimeout(this._socketTimer);
     clearTimeout(this._wakeTimer);
+    clearTimeout(this._stillTimer);
+    this._stillTimer = 0;
+    this._restarted = false;
     this.node?.disconnect();
     this.ctx?.close().catch(() => { });
     this.ctx = null;

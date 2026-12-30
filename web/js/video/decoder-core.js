@@ -168,11 +168,10 @@ export class DecoderCore {
     }
     // Watchdog: config accepted but nothing ever comes out.
     if (this.chunksSinceOutput > 30 && now - this.lastOutputAt > 2000) {
-      if (this.hwPref !== 'prefer-software') {
-        this.post({ type: 'log', level: 'warn', msg: 'decoder produced no output; retrying with software decoding' });
-        this.hwPref = 'prefer-software';
-        this._createDecoder();
-      }
+      // (In software too: left alone, the picture would stand still until the next connection.)
+      this.post({ type: 'log', level: 'warn', msg: 'decoder produced no output; retrying with software decoding' });
+      this.hwPref = 'prefer-software';
+      this._createDecoder();
     }
   }
 

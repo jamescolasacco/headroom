@@ -432,91 +432,228 @@ test('lost packets keep their place: faded out, silence, faded in; never a flush
   assert.ok(maxStep < 0.5 * 2 * Math.PI * 500 / 48000 + 0.01, `no click: ${maxStep}`);
 });
 
-// ------------------------------------------------------------------------------------------- standard = today
+// ------------------------------------------------------------------------------------------- standard
 
-/** Today's worklet.js (7522d38) and player.js's gap rule, ported verbatim as the reference. */
-class TodayWorklet {
-  constructor() {
-    this.TARGET = 48000 * 0.04; this.MAX = 48000 * 0.15; this.CAP = 48000 * 2;
-    this.l = new Float32Array(this.CAP); this.r = new Float32Array(this.CAP);
-    this.read = 0; this.write = 0; this.buffering = true; this.lastSeq = 0;
-  }
-  get size() { return this.write - this.read; }
-  packet(seq, left, right) { // player.js: a gap re-buffers, then the decoded PCM follows
-    if (seq !== this.lastSeq + 1 && this.lastSeq !== 0) { this.read = this.write; this.buffering = true; }
-    this.lastSeq = seq;
-    this.push(left, right);
-  }
-  push(left, right) {
-    for (let i = 0; i < left.length; i++) {
-      const idx = (this.write + i) % this.CAP;
-      this.l[idx] = left[i];
-      this.r[idx] = right[i];
+const TONE = 0.02; // radians a frame
+/**
+ * Plays a tone through standard mode for `sec` seconds. Packet k is made at 10k ms and arrives `delay(ms)` after its
+ * end (in order); `what(k)` says 'sound', 'silence', 'lost' or 'none' (nothing captured: seq stands still and timeUs goes on).
+ */
+function standard({ sec, delay = () => 20, what = () => 'sound', at = null }) {
+  const p = new Playout({ mode: 'standard' });
+  const x = new Float32Array(480), a = new Float32Array(128), b = new Float32Array(128);
+  const out = new Float32Array(sec * 48000), holes = [];
+  let k = 0, seq = 1, last = 0, prev = 0, step = 0, hole = 0;
+  for (let f = 0; f + 128 <= out.length; f += 128) {
+    for (;;) {
+      const t = Math.max(last, k * 10 + 10 + delay(k * 10));
+      if (t * 48 > f) break;
+      last = t;
+      const kind = what(k), timeUs = 5e6 + k * 10000;
+      if (kind === 'sound') for (let i = 0; i < 480; i++) x[i] = 0.5 * Math.sin((k * 480 + i) * TONE);
+      if (kind === 'sound') p.push({ seq, timeUs, codec: 0, left: x, right: x });
+      if (kind === 'silence') p.push({ seq, timeUs, codec: 2, frames: 480 });
+      if (kind !== 'none') seq++;
+      k++;
     }
-    this.write += left.length;
-    if (this.size > this.MAX) this.read = this.write - this.TARGET; // catch up
-    if (this.buffering && this.size >= this.TARGET) this.buffering = false;
+    p.render(a, b);
+    assert.deepEqual(a, b);
+    out.set(a, f);
+    for (const v of a) { step = Math.max(step, Math.abs(v - prev)); prev = v; }
+    // Holes in the sound, after its start.
+    if (a.every(v => v === 0)) hole += 128;
+    else { if (hole && f > hole + 128) holes.push({ at: (f - hole) / 48, ms: hole / 48 }); hole = 0; }
+    at?.(p, f / 48);
   }
-  flush() { this.read = this.write; this.buffering = true; }
-  process(out0, out1) {
-    const n = out0.length;
-    if (this.buffering || this.size < n) {
-      this.buffering = true;
-      out0.fill(0);
-      if (out1) out1.fill(0);
-      return true;
-    }
-    for (let i = 0; i < n; i++) {
-      const idx = (this.read + i) % this.CAP;
-      out0[i] = this.l[idx];
-      if (out1) out1[i] = this.r[idx];
-    }
-    this.read += n;
-    return true;
-  }
+  return { p, out, holes, step, st: p.stats() };
 }
+const NO_CLICK = 0.5 * TONE + 0.5 / 144 + 0.002; // the tone's own steepest step, and a fade's
 
-test('standard (priority off) plays exactly what today\'s worklet plays, sample for sample', () => {
-  for (const seed of [1, 2, 3]) {
-    const r = rng(seed);
-    const ref = new TodayWorklet(), p = new Playout({ mode: 'standard' });
-    const a0 = new Float32Array(128), a1 = new Float32Array(128), b0 = new Float32Array(128), b1 = new Float32Array(128);
-    let seq = 1, n = 0, compared = 0;
-    for (let step = 0; step < 60000; step++) {
-      const x = r();
-      if (x < 0.27) { // a packet: usually the next, sometimes after a gap (host silence) or a burst
-        if (r() < 0.02) seq += 1 + Math.floor(r() * 30);
-        const len = r() < 0.9 ? 480 : 960;
-        const left = new Float32Array(len), right = new Float32Array(len);
-        for (let i = 0; i < len; i++) { left[i] = Math.sin(n * 0.01) * 0.5; right[i] = Math.cos(n * 0.013) * 0.4; n++; }
-        ref.packet(seq, left, right);
-        p.push({ seq, codec: 0, left, right });
-        seq++;
-      } else if (x < 0.2701) {
-        ref.flush();
-        p.flush();
-      } else {
-        ref.process(a0, a1);
-        p.render(b0, b1);
-        for (let i = 0; i < 128; i++) if (a0[i] !== b0[i] || a1[i] !== b1[i]) assert.fail(`seed ${seed}, step ${step}, sample ${i}: ${b0[i]},${b1[i]} != ${a0[i]},${a1[i]}`);
-        compared++;
-      }
-    }
-    assert.ok(compared > 40000);
+test('standard: packets on time play sample for sample, 60 ms buffered', () => {
+  const { out, st, holes } = standard({ sec: 10 });
+  const first = out.findIndex(v => v !== 0) - 1; // (the tone starts at 0)
+  assert.ok(first / 48 >= 60 && first / 48 <= 85, `starts at ${first / 48} ms`);
+  for (let i = 144; first + i < out.length; i++) { // (after the fade-in: unmuting joins in the middle of sound)
+    if (out[first + i] !== Math.fround(0.5 * Math.sin(i * TONE))) assert.fail(`sample ${i}`);
+  }
+  assert.equal(holes.length, 0);
+  assert.equal(st.underruns, 0);
+});
+
+test('standard: stalls as long as one that cut the sound don\'t cut it again, and nothing clicks', () => {
+  const stalled = t => (t % 3000 >= 2000 ? Math.max(20, 2150 - t % 3000) : 20); // 150 ms, every 3 s
+  const { holes, st, step } = standard({ sec: 60, delay: stalled });
+  assert.equal(st.underruns, 1, `cut ${st.underruns} times`);
+  assert.ok(holes.length <= 1);
+  assert.ok(step <= NO_CLICK, `no click: ${step}`);
+});
+
+test('standard: after half a minute without a cut the delay comes down again', () => {
+  const seen = [];
+  const { st } = standard({
+    sec: 150, delay: t => (t >= 5000 && t < 5200 ? Math.max(20, 5200 - t) : 20),
+    at: (p, ms) => { if (ms % 1000 < 2.6) seen.push([ms, p.starget / 48]); },
+  });
+  const target = ms => seen.find(([t]) => t >= ms)[1];
+  assert.equal(st.underruns, 1);
+  assert.ok(target(10000) > 150 && target(10000) <= 250, `raised: ${target(10000)}`);
+  assert.equal(target(30000), target(10000));
+  assert.ok(target(100000) < target(30000) - 55, `coming down: ${target(100000)}`);
+  assert.ok(target(149000) >= 60);
+});
+
+test('standard: a few lost packets silence only themselves', () => {
+  const { holes, st, step, out } = standard({ sec: 6, what: k => (k >= 300 && k < 303 ? 'lost' : 'sound') });
+  assert.equal(st.underruns, 0);
+  assert.equal(st.flushes, 0);
+  assert.equal(holes.length, 1);
+  assert.ok(holes[0].ms <= 30, `${holes[0].ms} ms`);
+  assert.ok(step <= NO_CLICK, `no click: ${step}`);
+  const first = out.findIndex(v => v !== 0) - 1, i = 5 * 48000; // everything after it is where it was
+  assert.equal(out[first + i], Math.fround(0.5 * Math.sin(i * TONE)));
+});
+
+test('standard: packets the computer let go keep their place, however much of the hole has passed', () => {
+  // 160 ms of them: the buffer runs dry, and what comes next is on time.
+  const { p, holes, st, step } = standard({ sec: 6, what: k => (k >= 300 && k < 316 ? 'lost' : 'sound') });
+  assert.equal(holes.length, 1);
+  assert.ok(Math.abs(holes[0].ms - 160) <= 6, `a hole of ${holes[0].ms} ms`);
+  assert.ok(st.bufferedMs <= 75, `no further behind than before: ${st.bufferedMs}`);
+  assert.equal(p.starget, 60 * 48);
+  assert.ok(step <= NO_CLICK, `no click: ${step}`);
+});
+
+test('standard: sound with short silences between plays on, however full the buffer', () => {
+  // 40 ms of sound, 210 ms of silence, of which the Mac sends 200: with a 250 ms target, starting afresh at each hole
+  // never got to playing at all.
+  const { st, out } = standard({
+    sec: 20, delay: t => (t >= 2000 && t < 2230 ? Math.max(20, 2250 - t) : 20),
+    what: k => (k < 300 || k % 25 < 4 ? 'sound' : k % 25 < 24 ? 'silence' : 'lost'),
+  });
+  assert.equal(st.targetMs, 250);
+  let heard = 0;
+  for (let i = 4 * 48000; i < 19 * 48000; i++) if (out[i]) heard++;
+  assert.ok(Math.abs(heard / 48 - 15 * 160) < 60, `${heard / 48} ms heard of ${15 * 160}`);
+  assert.equal(st.underruns, 1);
+});
+
+test('standard: short pauses of the computer\'s sound (Windows) are played, and leave the buffer as it was', () => {
+  for (const ms of [20, 50, 120, 300]) {
+    const { st, holes, step } = standard({ sec: 20, what: k => (k % 100 >= 100 - ms / 10 ? 'none' : 'sound') });
+    assert.equal(st.underruns, 0, `${ms} ms: ${st.underruns} dropouts`);
+    assert.equal(st.targetMs, 60);
+    assert.ok(holes.length >= 18 && holes.every(h => Math.abs(h.ms - ms) < 12), `${ms} ms: ${JSON.stringify(holes.slice(0, 3))}`);
+    assert.ok(step <= NO_CLICK, `${ms} ms: no click: ${step}`);
   }
 });
 
-test('standard mode keeps the old messages working: PCM without a seq, and the old gap message', () => {
-  const p = new Playout({ mode: 'standard' }), ref = new TodayWorklet();
-  const a = new Float32Array(128), b = new Float32Array(128);
-  for (let k = 0; k < 50; k++) {
-    const left = new Float32Array(480).fill((k % 7) / 10);
-    p.push({ left, right: left });
-    ref.push(left, left);
-    if (k === 30) { p.flush(); ref.flush(); }
-    p.render(a); ref.process(b);
-    assert.deepEqual(a, b);
+test('standard: a computer whose clock is slow costs a hole now and then, not a stutter', () => {
+  // 0.29 s behind in the end: an hour at 80 ppm (here in 12 minutes).
+  const r = rng(3), late = new Map();
+  const { st, p } = standard({ sec: 720, delay: t => { if (!late.has(t)) late.set(t, 20 + 15 * r()); return late.get(t) + t * 400e-6; } });
+  assert.ok(st.underruns >= 2 && st.underruns <= 9, `dry ${st.underruns} times`);
+  assert.ok(p.starget <= 70 * 48, `the delay doesn't creep up: ${p.starget / 48}`);
+});
+
+test('standard: whatever the network and the computer do, no click, nothing but numbers, and the buffer stays in bounds', () => {
+  for (let seed = 1; seed <= 40; seed++) {
+    const r = rng(seed), p = new Playout({ mode: 'standard' }), q = [];
+    const jitter = 40 * r() ** 2, stalls = 0.004 * r(), losses = 0.01 * r(), pauses = 0.01 * r();
+    let seq = seed % 3 ? 1 : 0xffffff00, idle = 0, last = 0, held = 0, prev = 0, step = 0, hold = 0;
+    for (let t = 0; t < 30000; t += 10) {
+      if (r() < stalls) held = Math.max(held, t + 20 + 1500 * r() ** 3);
+      if (r() < pauses) { const ms = 10 * Math.floor(2 + 60 * r() ** 2); t += ms; idle += ms; } // (the sound goes on where it stopped)
+      if (r() < losses) { const n = Math.floor(1 + 50 * r() ** 3); seq += n; t += n * 10; }
+      if (r() < 0.0002) seq = 5; // the computer's sound starts again
+      last = Math.max(t + 30 + jitter * r(), held + 30, last + 0.3);
+      q.push({ at: last, t, tone: (t - idle) * 48, seq: seq++ >>> 0 });
+    }
+    const x = new Float32Array(480), a = new Float32Array(128);
+    for (let f = 0, k = 0; f < 29 * 48000; f += 128) {
+      for (; k < q.length && q[k].at <= f / 48; k++) {
+        for (let i = 0; i < 480; i++) x[i] = 0.5 * Math.sin((q[k].tone + i) * TONE);
+        p.push({ seq: q[k].seq, timeUs: 5e6 + q[k].t * 1000, codec: 0, left: x, right: x });
+      }
+      if (r() < 0.0001) hold = Math.floor(r() * 1000); // the output stands still
+      if (hold && hold--) continue;
+      if (r() < 0.0001) p.flush();
+      p.render(a);
+      for (const v of a) { step = Math.max(step, Math.abs(v - prev)); prev = v; }
+      assert.ok(p.bufferedFrames >= 0 && p.bufferedFrames < 1.4 * 48000, `seed ${seed}: ${p.bufferedFrames}`);
+    }
+    assert.ok(step <= NO_CLICK, `seed ${seed}: ${step}`); // (NaN too)
   }
+  const p = new Playout({ mode: 'standard' }), a = new Float32Array(128), odd = new Float32Array(480).fill(0.1);
+  odd[7] = NaN; odd[300] = Infinity;
+  for (let k = 0; k < 12; k++) p.push({ seq: k + 1, timeUs: k * 10000, codec: 0, left: odd, right: odd });
+  for (let k = 0; k < 40; k++) { p.render(a); assert.ok(a.every(Number.isFinite)); }
+});
+
+test('standard: the computer\'s silence and its pauses don\'t count as late', () => {
+  // The Mac skips seqs in silence; Windows captures nothing while no app plays, and its seq stands still.
+  for (const kind of ['lost', 'none', 'silence']) {
+    const { p, step, st } = standard({ sec: 30, what: k => (k % 300 >= 200 ? kind : 'sound') });
+    assert.equal(p.starget, 60 * 48, `${kind}: ${p.starget / 48}`);
+    if (kind !== 'silence') assert.ok(step <= NO_CLICK, `${kind}: no click: ${step}`); // (there the tone itself stops dead)
+    assert.ok(st.bufferedMs <= 110, `${kind}: ${st.bufferedMs}`);
+  }
+});
+
+test('standard: a burst far over the target is skipped without a click', () => {
+  for (const [ms, skips] of [[800, 1], [2500, 3]]) { // (all at once: more than a second over goes at once, the buffer holds two)
+    const { st, step } = standard({ sec: 20, delay: t => (t >= 5000 && t < 5000 + ms ? Math.max(20, 5000 + ms - t) : 20) });
+    assert.ok(st.droppedMs > 100, `${st.droppedMs}`);
+    assert.ok(st.skips >= 1 && st.skips <= skips, `${ms} ms: ${st.skips} skips`);
+    assert.ok(st.bufferedMs <= 370, `${st.bufferedMs}`);
+    assert.ok(step <= NO_CLICK, `no click: ${step}`);
+  }
+});
+
+test('standard: host times that jitter put no silence into the sound', () => {
+  // A sound device without times of its own is stamped on arrival: a busy moment looks like 20-40 ms went by.
+  const r = rng(11), p = new Playout({ mode: 'standard' }), x = new Float32Array(480), a = new Float32Array(128);
+  let k = 0, i = 0;
+  for (let f = 0; f < 30 * 48000; f += 128) {
+    while ((k * 10 + 30) * 48 <= f) {
+      for (let j = 0; j < 480; j++) x[j] = 0.5 * Math.sin((k * 480 + j) * TONE);
+      p.push({ seq: k + 1, timeUs: 5e6 + k * 10000 + (r() < 0.05 ? 20000 + 20000 * r() : 0), codec: 0, left: x, right: x });
+      k++;
+    }
+    p.render(a);
+    for (const v of a) {
+      if (!i && !v) continue; // not started yet (the tone starts at 0)
+      i++;
+      if (i > 200 && v !== Math.fround(0.5 * Math.sin(i * TONE))) assert.fail(`sample ${i} at ${f / 48} ms: ${v}`);
+    }
+  }
+  assert.ok(i > 29 * 48000);
+  assert.equal(p.stats().underruns, 0);
+});
+
+test('standard: a sound shorter than the buffer plays', () => {
+  // 30 ms, and then nothing for a second (Windows).
+  const { out, step } = standard({ sec: 8, what: k => (k % 100 < 3 ? 'sound' : 'none') });
+  let heard = 0;
+  for (const v of out) if (v) heard++;
+  assert.ok(heard >= 7 * 1440, `${heard / 48} ms heard`);
+  assert.ok(step <= NO_CLICK, `no click: ${step}`);
+});
+
+test('standard: PCM without a seq plays too, and flush() empties the buffer', () => {
+  const p = new Playout({ mode: 'standard' }), a = new Float32Array(128), x = new Float32Array(480).fill(0.25);
+  for (let k = 0; k < 6; k++) p.push({ left: x, right: x });
+  p.render(a);
+  p.render(a);
+  assert.ok(a[0] < 0.25 && a[127] === 0.25);
+  p.flush();
+  p.render(a); // what played last dies away ...
+  assert.ok(a[0] > 0.24 && a[127] < 0.05);
+  p.render(a);
+  p.render(a);
+  assert.ok(a.every(v => v === 0)); // ... and nothing follows
+  for (let k = 0; k < 6; k++) p.push({ left: x, right: x });
+  p.render(a);
+  assert.ok(a[0] < 0.01 && a[127] > 0.2);
 });
 
 // ------------------------------------------------------------------------------------------- watch streams
@@ -539,6 +676,35 @@ test('a watch stream jumps back to live after a stall in sound, then keeps its u
   const [t1, , c1] = at(60000), [t2, , c2] = at(61000);
   assert.ok(c1.playing && c2.playing);
   assert.ok(Math.abs((c2.hostUs - c1.hostUs) / 1000 - (t2 - t1)) < 30, `the clock moves with the output: ${(c2.hostUs - c1.hostUs) / 1000} ms in ${t2 - t1} ms`);
+});
+
+test('a stall costs one hole and one skip, however fast its backlog comes; then the sound is where it was', () => {
+  for (const [opts, stallMs, behind] of [[WATCH_LIMITS, 900, 200], [WATCH_LIMITS, 2500, 200], [{}, 2500, 1500]]) {
+    for (const linkMs of [0.4, 1.2, 3, 6]) {
+      const r = rng(7), stall = at => (at > 40000 && at < 40000 + stallMs ? 40000 + stallMs : 0);
+      const arr = arrivals(5000, { delay: () => 40 + 20 * r(), stall, linkMs });
+      let last = null;
+      const res = run({ arr, kind: () => 'sound', opts, warmMs: 0, onQuantum: (p, f) => { last = [p.stats(), f, p.clock()]; } });
+      const [st, f, clock] = last, late = f / 48 - clock.hostUs / 1000, what = `${stallMs} ms at ${linkMs} ms a packet (${JSON.stringify(opts)})`;
+      assert.equal(st.underruns, 1, `${what}: dry ${st.underruns} times`);
+      assert.equal(st.skips, 1, `${what}: ${st.skips} skips`);
+      assert.ok(late < behind, `${what}: ${late} ms behind`);
+      assert.equal(res.c.nan, 0);
+    }
+  }
+});
+
+test('a watch stream whose packets are all late from some moment on is timed afresh, and still jumps back to live', () => {
+  // Back after 10 s without a connection: the computer's sound had stopped, and its numbers go on where they were.
+  const r = rng(5), away = k => (k >= 3000 ? 10000 : 0);
+  const arr = arrivals(8000, { delay: k => 40 + 20 * r() + away(k) + (k >= 6000 && k < 6200 ? (6200 - k) * 10 : 0), linkMs: 1.2 });
+  let last = null;
+  const res = run({ arr, opts: WATCH_LIMITS, warmMs: 0, onQuantum: (p, f) => { last = [p.stats(), f / 48 - 10000 - p.clock()?.hostUs / 1000]; } });
+  const [st, behind] = last;
+  assert.ok(behind < 250, `${behind} ms behind`);
+  assert.equal(st.underruns, 2, 'the connection, and the stall');
+  assert.equal(st.skips, 1);
+  assert.equal(res.c.nan, 0);
 });
 
 test('a watch stream never lets its target pass 500 ms, and takes its picture\'s extra delay in silence', () => {

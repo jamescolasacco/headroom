@@ -10,6 +10,11 @@ public final class InputContext {
     fileprivate var keys = Set<String>()
     fileprivate var buttons = Set<Int>()
     fileprivate let lock = NSLock()
+    /// The app in front keeps the pointer in place during this viewer's drag (true), or that's over (false). Called on
+    /// the input queue.
+    var onPointerHeld: ((Bool) -> Void)?
+    /// Where this viewer has its pointer (global points, outside the screen too). Input queue only.
+    fileprivate var pointer: CGPoint?
     public init() {}
 }
 
@@ -34,6 +39,9 @@ public final class InputInjector {
     private var buttonsDown = Set<Int>()
     /// The last position we posted (global points; negative on displays left of / above the main one).
     private var lastPos: CGPoint?
+    /// While a button is held: the drag, and whose it is.
+    private var drag: HeldPointer?
+    private weak var dragger: InputContext?
     private var clickButton = -1
     private var clickCount = 0
     private var clickTime = Date.distantPast
@@ -42,6 +50,12 @@ public final class InputInjector {
     private var warnedAccessibility = false
     private var secureInputShown: Bool?
     private var secureInputCheckedAt = Date.distantPast
+    /// When a viewer last did more than move the pointer (Clock ms): the screen is about to change (CaptureWatchdog).
+    let lastInputMs = Locked<Int64>(0)
+    /// Where an app keeps the pointer during a drag, as of our last move. For a moment after each, the pointer is where that
+    /// put it: read just then, it would seem to jump to and fro (CursorTracker).
+    private let held = Locked<(at: CGPoint, ms: Int64)?>(nil)
+    var heldPointer: CGPoint? { held.get.flatMap { Clock.nowMs - $0.ms < 50 ? $0.at : nil } }
 
     private init() {
         source = CGEventSource(stateID: .hidSystemState)
@@ -65,31 +79,72 @@ public final class InputInjector {
             Log.warn("input", "Accessibility permission is missing: input is ignored by macOS. \(Permissions.accessibilityHint)")
         }
         e.post(tap: .cghidEventTap)
+        if e.type != .mouseMoved { lastInputMs.with { $0 = Clock.nowMs } }
     }
 
     // --------------------------------------------------------------------------------------- mouse
 
-    /// Move to an absolute position in global display points.
-    public func moveTo(_ x: Double, _ y: Double) {
+    /// Move to an absolute position in global display points. `beyond`: the same position when a drag left the screen,
+    /// not kept inside it; it counts only as motion (see HeldPointer).
+    public func moveTo(_ ctx: InputContext, _ p: CGPoint, beyond: CGPoint? = nil) {
         let id = moveOrder.with { $0.latest += 1; return $0.latest }
+        // Coalesce: skip if a newer move is queued and no click/scroll needs this position first.
+        let superseded = { [moveOrder] in moveOrder.with { $0.latest > id && $0.barrier < id } }
         queue.async { [self] in
-            // Coalesce: skip if a newer move is queued and no click/scroll needs this position first.
-            if moveOrder.with({ $0.latest > id && $0.barrier < id }) { return }
-            let p = CGPoint(x: x, y: y)
-            if p == lastPos { return }
-            let dx = lastPos.map { p.x - $0.x } ?? 0, dy = lastPos.map { p.y - $0.y } ?? 0
-            lastPos = p
-            postMove(to: p, dx: dx, dy: dy)
+            if superseded() { return }
+            let viewer = beyond ?? p
+            defer { ctx.pointer = viewer }
+            guard drag != nil, dragger === ctx else {
+                // (Someone else's pointer says nothing about how far the one dragging has moved.)
+                if p == lastPos || drag?.captured == true { return }
+                let dx = lastPos.map { p.x - $0.x } ?? 0, dy = lastPos.map { p.y - $0.y } ?? 0
+                lastPos = p
+                postMove(to: p, dx: dx, dy: dy)
+                drag?.posted(p, nowMs: Self.nowMs)
+                return
+            }
+            let pointer = settledPointer()
+            // A newer one came while waiting: it goes from the same place, so this motion is in it.
+            if superseded() { return }
+            guard let m = drag!.move(viewer: viewer, inside: p, pointer: pointer) else { return }
+            let to = drag!.captured ? Self.clampToDisplays(m.to) : m.to
+            if drag!.captured { held.with { $0 = (pointer, Clock.nowMs) } }
+            lastPos = to
+            postMove(to: to, dx: m.dx, dy: m.dy)
+            drag!.posted(to, nowMs: Self.nowMs)
+        }
+    }
+
+    private static var nowMs: Double { Double(Clock.nowUs) / 1000 }
+
+    /// Where the pointer is now.
+    private var pointer: CGPoint? { TestInput.enabled ? TestInput.shared.pointer : CGEvent(source: nil)?.location }
+
+    /// During a drag: where the pointer is, once it's clear whether our last move or the app put it there. Tells the
+    /// viewer when it turns out the app keeps it in place.
+    private func settledPointer(up: Bool = false) -> CGPoint {
+        while true {
+            let p = pointer ?? lastPos ?? .zero
+            let was = drag!.captured
+            let ms = drag!.wait(pointer: p, nowMs: Self.nowMs, up: up)
+            if drag!.captured, !was {
+                Log.debug("input", "the app in front keeps the pointer in place: this drag goes on by its motion")
+                dragger?.onPointerHeld?(true)
+            }
+            if ms <= 0 { return p }
+            // Before that's known, it's nearly always a matter of a moment: look again soon.
+            usleep(UInt32((drag!.captured ? ms : min(ms, 1)) * 1000))
         }
     }
 
     /// Relative motion (pointer lock / games): apps that hide the cursor read the deltas.
     public func moveBy(_ dx: Int, _ dy: Int) {
         queue.async { [self] in
-            let cur = TestInput.enabled ? lastPos ?? TestInput.startPointer : CGEvent(source: nil)?.location ?? lastPos ?? .zero
+            let cur = pointer ?? lastPos ?? .zero
             let p = Self.clampToDisplays(CGPoint(x: cur.x + CGFloat(dx), y: cur.y + CGFloat(dy)))
             lastPos = p
             postMove(to: p, dx: CGFloat(dx), dy: CGFloat(dy))
+            if drag?.captured == false { drag = nil } // the motion alone goes out already
         }
     }
 
@@ -112,7 +167,7 @@ public final class InputInjector {
         guard (0...4).contains(b) else { return }
         ctx.lock.lock(); if down { ctx.buttons.insert(b) } else { ctx.buttons.remove(b) }; ctx.lock.unlock()
         moveOrder.with { $0.barrier = $0.latest }
-        queue.async { [self] in sendButton(b, down: down) }
+        queue.async { [self] in sendButton(ctx, b, down: down) }
     }
 
     /// Where the next click lands: the position we last posted (the system's cursor can lag a just-posted move).
@@ -124,9 +179,15 @@ public final class InputInjector {
         switch b { case 0: return 0; case 2: return 1; case 1: return 2; default: return b } // 3 back, 4 forward
     }
 
-    private func sendButton(_ b: Int, down: Bool) {
+    private func sendButton(_ ctx: InputContext, _ b: Int, down: Bool) {
         if down == buttonsDown.contains(b) { return }
-        let pos = clickPosition
+        // The button goes up where the pointer is: an app that keeps it in place would take our last move for more motion.
+        var pos = clickPosition
+        if drag != nil {
+            let pointer = settledPointer(up: !down) // (first: it can find out that the app holds the pointer)
+            pos = drag!.release(pointer: pointer)
+        }
+        lastPos = pos
         if down {
             // Count clicks like the window server does: same button, within the double-click interval, nearby.
             let now = Date()
@@ -154,6 +215,17 @@ public final class InputInjector {
         e?.setIntegerValueField(.mouseEventButtonNumber, value: Int64(Self.cgButtonNumber(b)))
         e?.flags = modifierFlags
         post(e)
+        if down, drag == nil {
+            drag = HeldPointer(press: pos, viewer: ctx.pointer ?? pos, nowMs: Self.nowMs)
+            dragger = ctx
+        } else if buttonsDown.isEmpty {
+            if drag?.captured == true { dragger?.onPointerHeld?(false) }
+            held.with { $0 = nil }
+            drag = nil
+            dragger = nil
+        } else {
+            drag?.posted(pos, nowMs: Self.nowMs)
+        }
     }
 
     /// Wheel in Windows units (120 = one notch; fractions allowed). +dy scrolls up, +dx scrolls right.
@@ -330,7 +402,7 @@ public final class InputInjector {
         guard !keys.isEmpty || !buttons.isEmpty else { return }
         queue.async { [self] in
             for c in keys where c != "CapsLock" { sendKey(c, down: false) }
-            for b in buttons { sendButton(b, down: false) }
+            for b in buttons { sendButton(ctx, b, down: false) }
         }
     }
 

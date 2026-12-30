@@ -72,7 +72,7 @@ async function evaluate(expression, userGesture = false) {
 const state = () => evaluate(`(() => {
   const s = __headroomSession, w = s.presenter.watchState, a = s.audio.stats, c = s.audio.clock;
   return { watching: s.watching, w, clock: c, audio: a && { playing: a.playing, codec: a.codec, underruns: a.underruns,
-    concealedMs: a.concealedMs, skips: a.skips, skippedMs: a.skippedMs, bufferedMs: a.bufferedMs, targetMs: a.targetMs,
+    concealedMs: a.concealedMs, skips: a.skips, skippedMs: a.skippedMs, droppedMs: a.droppedMs, bufferedMs: a.bufferedMs, targetMs: a.targetMs,
     extraMs: a.extraMs, maxDelayMs: a.maxDelayMs }, fps: s.presenter.fps, dec: s.presenter.lastStats,
     host: s.hostStats && { watch: s.hostStats.watch, watchLagMs: s.hostStats.watchLagMs, watchDropped: s.hostStats.watchDropped, fps: s.hostStats.fps } };
 })()`);
@@ -178,12 +178,18 @@ try {
   assert.equal(s.audio.underruns - before.underruns, 0, 'no dropout through the jitter');
 
   // 3. A stall the delay doesn't cover: back to live, not further behind.
-  const jumpsBefore = s.w.jumps, skipsBefore = s.audio.skips;
-  await until(async () => { const x = await state(); return x.w.jumps > jumpsBefore || x.audio.skips > skipsBefore; },
+  // (Where the music is silent just then, the sound's backlog goes in the silence: nothing is skipped.)
+  const was = s;
+  await until(async () => {
+    const x = await state();
+    return x.w.jumps > was.w.jumps || x.audio.skips > was.audio.skips || x.audio.droppedMs > was.audio.droppedMs + stallMs / 3;
+  },
     `a ${stallMs} ms stall (every ${stallEvery / 1000} s) to come and be jumped over`, stallEvery + 10000);
   await sleep(3000);
   s = await state();
   console.log('after a stall:', JSON.stringify({ w: s.w && { delayMs: s.w.delayMs, targetMs: s.w.targetMs, jumps: s.w.jumps }, audio: s.audio }));
+  assert.ok(s.audio.underruns - was.audio.underruns <= 2 && s.audio.skips - was.audio.skips <= 2,
+    `one hole and one skip, not a stutter: dry ${s.audio.underruns - was.audio.underruns} times, ${s.audio.skips - was.audio.skips} skips`);
   assert.ok(s.w.delayMs <= 520, `back near live after the stall: ${s.w.delayMs} ms behind`);
   assert.ok(s.audio.bufferedMs <= 520, `the sound too: ${s.audio.bufferedMs} ms buffered`);
 

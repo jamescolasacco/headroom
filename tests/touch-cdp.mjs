@@ -204,6 +204,30 @@ async function joinAsGuest(name) {
   await sleep(500);
 }
 
+/** The app in front is a knob (it keeps the pointer in place during a drag, as music apps do), or an ordinary one. */
+const knob = on => json(`${admin}/test-input/knob`, { method: 'POST', body: JSON.stringify({ on }) });
+
+/** `drag` moves up, then `back` down again: the knob must turn as far as the viewer's pointer went, both ways. */
+async function turnsAsFarAsDragged({ drag, back, lift }) {
+  await knob(true);
+  try {
+    await drag();
+    const up = await settle(150);
+    const at = async () => (await evaluate('window.__sent')).filter(e => e[1] === 'at').at(-1)[3] * bounds[3];
+    const press = up.mouse.find(e => e.type === 'down'), gone = press.y - bounds[1] - await at();
+    assert.ok(gone > 60, `the viewer's pointer went up: ${gone}`);
+    assert.ok(Math.abs(up.state.knob.turned - gone) <= 6, `dragged ${gone.toFixed(1)} up, the knob turned ${up.state.knob.turned}`);
+    await back();
+    const down = await settle(150), left = press.y - bounds[1] - await at();
+    assert.ok(Math.abs(down.state.knob.turned - left) <= 6, `dragged back to ${left.toFixed(1)}, the knob is at ${down.state.knob.turned}`);
+    await lift();
+    const done = await settle(400), end = done.mouse.findLast(e => e.type === 'up');
+    assert.ok(near(end, press, 0.6), `let go at the knob: ${end.x},${end.y}, pressed at ${press.x},${press.y}`);
+    assert.deepEqual(done.state.buttons, []);
+    return { press, turned: [up.state.knob.turned, down.state.knob.turned], gone, left };
+  } finally { await knob(false); }
+}
+
 async function sessionId(name) {
   return (await json(`${admin}/status`)).sessions.find(s => s.device === name)?.id;
 }
@@ -311,6 +335,33 @@ try {
     assert.deepEqual(r.state.buttons, []);
   });
 
+  await scenario('trackpad: a knob turns as far as the finger drags, both ways, and the pointer stays at it', async () => {
+    let seen;
+    const r = await turnsAsFarAsDragged({
+      drag: () => slide(pic.cx, pic.cy + 60, 0, -90, { pause: 520, steps: 30, keep: true }),
+      back: async () => {
+        seen = await evaluate('[__headroomSession.touch.captured, __headroomSession.cursor.x / __headroomSession.viewport.srcW, __headroomSession.cursor.y / __headroomSession.viewport.srcH]');
+        await evaluate(`(() => { const s = __headroomSession; globalThis.__held = []; s.conn.addEventListener('cursor-pos', e => {
+          if (s.touch.captured) __held.push([e.detail.x / s.viewport.srcW, e.detail.y / s.viewport.srcH]); }); return true; })()`);
+        for (let i = 1; i <= 30; i++) { await sleep(16); await finger.move(1, pic.cx, pic.cy - 30 + i * 3); }
+      },
+      lift: () => finger.up(1),
+    });
+    assert.equal(seen[0], true, 'the viewer knows the pointer is held');
+    const strayed = (await evaluate('__held')).map(([x, y]) => toPoints(x, y)).filter(p => !near(p, r.press, 1.5));
+    assert.equal(strayed.length, 0, `the pointer shown stays at the knob, without jumping to and fro: ${strayed.length} times off, as at ${JSON.stringify(strayed[0])}`);
+    assert.ok(near(toPoints(seen[1], seen[2]), r.press, 4), `drawn at the knob during the drag: ${JSON.stringify(toPoints(seen[1], seen[2]))} vs ${r.press.x},${r.press.y}`);
+    const after = await evaluate('__headroomSession.touch.cursor');
+    assert.ok(near(toPoints(after.nx, after.ny), r.press, 4), 'and it goes on from there');
+    // The next drag, on an ordinary app, follows the finger as before.
+    await mark();
+    await slide(pic.cx, pic.cy, 40, 20, { pause: 520 });
+    const next = await settle(400);
+    assert.ok(near(next.mouse.find(e => e.type === 'down'), r.press, 4), 'pressed where the pointer was left');
+    const shown = await evaluate('__headroomSession.touch.cursor');
+    assert.ok(near(next.mouse.findLast(e => e.type === 'up'), toPoints(shown.nx, shown.ny), 2));
+  });
+
   await scenario('trackpad: two-finger tap, then two fingers drag: a right-click drag', async () => {
     await two(pic.cx, pic.cy);
     await sleep(120);
@@ -402,6 +453,31 @@ try {
 
   // ------------------------------------------------------------------ touch mode
   await setMode('touch');
+
+  await scenario('touch mode and a mouse: a knob turns as far as the drag goes, past the top of the picture too', async () => {
+    const x = pic.left + pic.width * 0.6, y = pic.top + 50;
+    const touched = await turnsAsFarAsDragged({
+      drag: () => slide(x, y, 0, -100, { pause: 80, steps: 30, keep: true }),
+      back: async () => { for (let i = 1; i <= 30; i++) { await sleep(16); await finger.move(1, x, y - 100 + i * 4); } },
+      lift: () => finger.up(1),
+    });
+    assert.ok(touched.gone > touched.press.y - bounds[1], 'it went past the top edge');
+    await mark();
+    const shown = [], drawn = `(() => { const c = __headroomSession.cursor; return { mode: c.mode, own: c.layer.style.cursor !== 'none', drawn: !c.el.hidden }; })()`;
+    const mouse = (type, dy, buttons) => call('Input.dispatchMouseEvent', { type, x, y: y + dy, button: type === 'mouseMoved' ? 'none' : 'left', buttons, clickCount: 1 });
+    await turnsAsFarAsDragged({
+      drag: async () => {
+        await mouse('mouseMoved', 0, 0); await mouse('mousePressed', 0, 1);
+        for (let i = 1; i <= 30; i++) { await sleep(8); await mouse('mouseMoved', -i * 3, 1); }
+      },
+      back: async () => {
+        shown.push(await evaluate(drawn));
+        for (let i = 1; i <= 30; i++) { await sleep(8); await mouse('mouseMoved', -90 + i * 4, 1); }
+      },
+      lift: async () => { await mouse('mouseReleased', 30, 0); await sleep(50); shown.push(await evaluate(drawn)); },
+    });
+    assert.deepEqual(shown, [{ mode: 'css', own: false, drawn: true }, { mode: 'css', own: true, drawn: false }], 'one pointer: at the knob, then the mouse again');
+  });
 
   await scenario('touch mode: a tap clicks under the finger; tap tap double-clicks there; a drag drags from where it landed', async () => {
     const p = { x: pic.left + pic.width * 0.3, y: pic.top + pic.height * 0.4 };

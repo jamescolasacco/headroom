@@ -12,6 +12,8 @@ import Foundation
 ///    (emptied when the engine starts);
 ///  * `<file.jsonl>.state.json`: what the recorder keeps (TestInputModel.json), rewritten on every change;
 ///  * GET /api/admin/test-input (the same state) and POST /api/admin/test-input/reset, on the loopback admin API;
+///  * POST /api/admin/test-input/knob {"on": true}: the app in front is a knob that keeps the pointer in place during a
+///    drag, as music apps do (TestInputModel.Knob);
 ///  * the test pattern draws the field, what's held, the last event and the pointer (TestPatternSource).
 public final class TestInput {
     /// The log, when test input is on: HEADROOM_TEST_INPUT set, with the synthetic display (--test-pattern).
@@ -114,6 +116,13 @@ public final class TestInput {
             if kind == "down" || kind == "up" { fields["clickState"] = clicks }
             if kind == "down" { lock.lock(); lastDown = Date(); lock.unlock() }
             change(t, "mouse", fields) { $0.mouse(type: kind, button: button, x: p.x, y: p.y, clickState: clicks, t: t) }
+            if kind == "dragged" {
+                // The knob puts the pointer back a moment after the event, as an app does.
+                io.asyncAfter(deadline: .now() + .milliseconds(3)) { [self] in
+                    lock.lock(); let turned = model.turnKnob(); if turned { version += 1 }; lock.unlock()
+                    if turned { scheduleState() }
+                }
+            }
         case .scrollWheel:
             // +dy up, +dx right (the protocol's directions), in the event's own units.
             let pixels = e.getIntegerValueField(.scrollWheelEventIsContinuous) != 0
@@ -163,6 +172,12 @@ public final class TestInput {
         var s = model.json
         if let p = Self.logPath { s["log"] = p }
         return s
+    }
+
+    /// The app in front is a knob from now on, or an ordinary one again.
+    public func setKnob(_ on: Bool) {
+        lock.lock(); model.knob = on ? .init() : nil; version += 1; lock.unlock()
+        io.async { [self] in scheduleState() }
     }
 
     /// Clears the field, shortcuts, clicks and counters (not the log, nor what's held or where the pointer is).
@@ -259,6 +274,15 @@ struct TestInputModel {
         var t: Int
     }
 
+    /// A knob as music apps make them: a drag turns it by as far as each event moved the pointer, which then goes back to
+    /// where the button went down. (`turned`: up is more, in points; `moves`: how many times it turned.)
+    struct Knob {
+        var turned = 0.0
+        var moves = 0
+        var origin: CGPoint?
+    }
+
+    var knob: Knob?
     var field = ""
     var shortcuts: [String] = []
     /// Modifier keys down, as the last flagsChanged event had them (Caps Lock is `caps`, a lock, not a key held).
@@ -330,7 +354,10 @@ struct TestInputModel {
             clicks.append(Click(button: b, clickState: clickState, x: x, y: y, t: t))
             if clicks.count > 20 { clicks.removeFirst(clicks.count - 20) }
             last = "\(b) down ×\(clickState) \(at)"
+            knob?.origin = pointer
         case "up":
+            turnKnob()
+            knob?.origin = nil
             buttons.removeAll { $0 == b }
             last = "\(b) up \(at)"
         case "dragged":
@@ -338,6 +365,16 @@ struct TestInputModel {
         default:
             last = "move \(at)"
         }
+    }
+
+    /// The knob takes how far the pointer is from where the drag began, and puts it back there.
+    @discardableResult
+    mutating func turnKnob() -> Bool {
+        guard let origin = knob?.origin, let p = pointer, p != origin else { return false }
+        knob?.turned += origin.y - p.y
+        knob?.moves += 1
+        pointer = origin
+        return true
     }
 
     mutating func scroll(dx: Double, dy: Double) {
@@ -389,6 +426,7 @@ struct TestInputModel {
             "keys": keysDown.map(\.label),
             "caps": caps,
             "buttons": buttons,
+            "knob": knob.map { ["turned": $0.turned, "moves": $0.moves] as Any } ?? NSNull(),
             "pointer": pointer.map { ["x": Double($0.x), "y": Double($0.y)] as Any } ?? NSNull(),
             "clicks": clicks.map { ["button": $0.button, "clickState": $0.clickState, "x": $0.x, "y": $0.y, "t": $0.t] as JSONObject },
             "scroll": ["dx": scrollX, "dy": scrollY, "events": scrolls] as JSONObject,

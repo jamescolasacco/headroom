@@ -2,7 +2,7 @@
 // app open when the network is flaky, or so slow that the page would stay blank: a page that isn't here within
 // PAGE_WAIT_MS opens from the cache, with all its files, so one page never mixes two versions.
 const PREFIX = 'headroom-shell-';
-const CACHE = PREFIX + 'v21';
+const CACHE = PREFIX + 'v22';
 const PAGE_WAIT_MS = 3000;
 const cachedPages = new Set(); // the pages (client ids) opened from the cache
 const SHELL = [

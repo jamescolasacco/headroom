@@ -60,12 +60,20 @@ public final class H264Encoder {
     private var transfer: VTPixelTransferSession?
     private let fps: Int
     private let onOutput: (EncodedPacket) -> Void
+    /// A frame it took and left out (its rate control, or an error): that picture isn't on its way.
+    var onDropped: ((_ captureUs: Int64) -> Void)?
+    private var waitingSinceUs: Int64 = 0 // the oldest unanswered moment: a frame went in, or the last one came out
     private let lock = NSLock()
     private var inFlightCount = 0
+    private var failed = 0
     private var submitted: [Int64: (us: Int64, refinement: Bool)] = [:]  // capture µs -> when it was submitted, and what it is
     private let rc = RateControl.current
 
     public var inFlight: Int { lock.lock(); defer { lock.unlock() }; return inFlightCount }
+    /// How long it has owed an answer for a frame (0: it owes none).
+    var silentMs: Int64 { lock.lock(); defer { lock.unlock() }; return inFlightCount > 0 ? (Clock.nowUs - waitingSinceUs) / 1000 : 0 }
+    /// Frames in a row that ended in an error. A session whose encoder process went away fails every one from then on.
+    var failedInARow: Int { lock.lock(); defer { lock.unlock() }; return failed }
 
     private struct Attempt { let label: String; let spec: [CFString: Any]; let lowLatency: Bool }
 
@@ -195,6 +203,7 @@ public final class H264Encoder {
         CVBufferSetAttachment(dst, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2, .shouldPropagate)
 
         lock.lock()
+        if inFlightCount == 0 { waitingSinceUs = Clock.nowUs }
         inFlightCount += 1
         submitted[captureUs] = (Clock.nowUs, refinement)
         if submitted.count > 64 { submitted.removeAll() }
@@ -207,7 +216,7 @@ public final class H264Encoder {
             self?.encoded(status, flags, sample, captureUs)
         }
         if st != noErr {
-            lock.lock(); inFlightCount -= 1; submitted[captureUs] = nil; lock.unlock()
+            lock.lock(); inFlightCount -= 1; failed += 1; submitted[captureUs] = nil; lock.unlock()
             Log.warn("encoder", "EncodeFrame failed (\(st))")
             return false
         }
@@ -217,10 +226,13 @@ public final class H264Encoder {
     private func encoded(_ status: OSStatus, _ flags: VTEncodeInfoFlags, _ sample: CMSampleBuffer?, _ captureUs: Int64) {
         lock.lock()
         inFlightCount = max(0, inFlightCount - 1)
+        waitingSinceUs = Clock.nowUs
+        failed = status == noErr ? 0 : failed + 1
         let info = submitted.removeValue(forKey: captureUs)
         lock.unlock()
         guard status == noErr, !flags.contains(.frameDropped), let sample else {
             if status != noErr { Log.warn("encoder", "encode error \(status)") }
+            onDropped?(captureUs)
             return
         }
         let ms = info.map { Double(Clock.nowUs - $0.us) / 1000 } ?? 0
@@ -234,10 +246,16 @@ public final class H264Encoder {
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_DataRateLimits, value: Self.dataRateLimits(kbps, rc) as CFArray)
     }
 
-    public func invalidate() {
+    /// `stuck`: it doesn't answer, so its last frames aren't waited for, and letting go of it may take for ever: that's on
+    /// a thread of its own.
+    public func invalidate(stuck: Bool = false) {
         if let session {
-            VTCompressionSessionCompleteFrames(session, untilPresentationTimeStamp: .invalid)
-            VTCompressionSessionInvalidate(session)
+            if stuck {
+                Thread.detachNewThread { VTCompressionSessionInvalidate(session) }
+            } else {
+                VTCompressionSessionCompleteFrames(session, untilPresentationTimeStamp: .invalid)
+                VTCompressionSessionInvalidate(session)
+            }
         }
         session = nil
         if let transfer { VTPixelTransferSessionInvalidate(transfer) }

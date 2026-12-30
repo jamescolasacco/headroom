@@ -26,7 +26,7 @@ test('delayed pointer reports cannot rewind newer touch motion, and a settled wa
   const positions = [], touch = [];
   s.permissions = { input: true };
   s.viewport = { srcW: 1000, srcH: 500 };
-  s.cursor = { mode: 'overlay', revision: 1, setVisible() {}, setPosition: (...p) => positions.push(p) };
+  s.cursor = { mode: 'overlay', revision: 1, setVisible() {}, setAway() {}, setPosition: (...p) => positions.push(p) };
   s.touch = { drivingCursor: () => driving, remoteCursor: (...p) => touch.push(p) };
   s._cursorPosition({ x: 10, y: 30, visible: true });
   s.cursor.revision++;
@@ -44,6 +44,37 @@ test('delayed pointer reports cannot rewind newer touch motion, and a settled wa
   s._cursorPosition({ x: -100, y: 250, visible: false });
   assert.deepEqual(positions, [[500, 125, true]]);
   assert.deepEqual(touch, [[0.5, 0.25]]);
+});
+
+test('a pointer whose place came before the size of the display is judged again: on another one, the mouse here stays in sight', () => {
+  const s = Object.create(Session.prototype), did = [];
+  s.conn = new EventTarget();
+  s.permissions = { input: true };
+  s.viewport = { srcW: 0, srcH: 0, setSizes(w, h, sw, sh) { this.srcW = sw; this.srcH = sh; } };
+  s.presenter = { configure() {} };
+  s.cursor = { mode: 'css', setAway: () => did.push('away'), setPosition: (x, y, visible) => did.push([x, y, visible]) };
+  s.touch = { remoteCursor() {} };
+  s._hideOverlay = () => {};
+  s._wireConnection();
+  const send = (type, detail) => s.conn.dispatchEvent(new CustomEvent(type, { detail }));
+  send('cursor-pos', { x: 2500, y: 300, visible: false });
+  send('video-config', { monitor: 'a', width: 960, height: 540, sourceWidth: 1920, sourceHeight: 1080 });
+  assert.deepEqual(did, [[2500, 300, false], 'away']);
+});
+
+test('word of a held pointer counts for the drawn one only while the button is down here', () => {
+  const s = Object.create(Session.prototype), held = [];
+  s.cursor = { setHeld: on => held.push(on) };
+  s.touch = { captured: false, pointerHeld() {} };
+  s.mouse = { buttons: new Set() };
+  s._pointerHeld(true);
+  s.touch.captured = true;
+  s._pointerHeld(true);
+  s.touch.captured = false;
+  s.mouse.buttons.add(0);
+  s._pointerHeld(true);
+  s._pointerHeld(false);
+  assert.deepEqual(held, [false, true, true, false]);
 });
 
 test('incomplete cursor packets are ignored and valid shapes and references still arrive', () => {
@@ -436,6 +467,31 @@ test('a decoder that fails now and then stays on hardware; failures one after an
   assert.equal(core.hwPref, 'no-preference');
   for (let i = 0; i < 3; i++) { clock += 200; core._error(new Error('decode failed')); }
   assert.equal(core.hwPref, 'prefer-software');
+});
+
+test('a decoder that goes quiet is started over each time, on software too', t => {
+  let clock = 0, made = 0;
+  t.mock.method(performance, 'now', () => clock);
+  const had = [globalThis.VideoDecoder, globalThis.EncodedVideoChunk];
+  t.after(() => { [globalThis.VideoDecoder, globalThis.EncodedVideoChunk] = had; });
+  globalThis.VideoDecoder = class {
+    constructor() { made++; this.decodeQueueSize = 0; }
+    configure() { this.state = 'configured'; }
+    decode() { }
+    close() { this.state = 'closed'; }
+  };
+  globalThis.EncodedVideoChunk = class { };
+  const asked = [];
+  const core = new DecoderCore({ kind: 'canvas', canvas: canvas() }, m => { if (m.type === 'need-keyframe') asked.push(m.reason); });
+  t.after(() => core.close());
+  core.ctx = {};
+  core.configure({ epoch: 1, codec: 'avc1.640028', width: 640, height: 360 });
+  const watch = () => { for (let i = 0; i < 100; i++) { clock += 33; core.decode({ epoch: 1, frameId: i, key: i === 0, ts: clock * 1000, data: new ArrayBuffer(1) }); } };
+  watch();
+  assert.deepEqual([made, core.hwPref], [2, 'prefer-software']);
+  watch();
+  assert.equal(made, 3, 'quiet again: another one, not a picture that stands still for good');
+  assert.ok(asked.length >= 2, 'each with a new whole picture');
 });
 
 test('the display you chose is kept while the computer\'s displays sleep', () => {

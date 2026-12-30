@@ -89,6 +89,18 @@ public enum Engine {
         }
     }
 
+    /// Ends the engine for the menu-bar app to start it again. Viewers aren't told goodbye: to them it's a dropped
+    /// connection, and they come back by themselves.
+    static func restart(code: Int32) {
+        for s in SessionManager.active { s.releaseHeldInput() }
+        DispatchQueue.global().async {
+            Thread.sleep(forTimeInterval: 0.2) // what's held is let go on the input queue
+            server?.shutdown()
+            Log.flush()
+            exit(code)
+        }
+    }
+
     private static func printBanner(_ host: WebHost) {
         let cfg = ConfigStore.current
         var s = "\n  Headroom \(HostInfo.version) — \(HostInfo.name)\n\n"

@@ -20,7 +20,7 @@ ExpectShape(0, false);
 Console.WriteLine("Windows cursor shape cache passed");
 
 var pointer = new DesktopCursor();
-void ExpectCursor(bool? separate, (int X, int Y, bool Showing)? sample, (int X, int Y, bool Visible) wanted)
+void ExpectCursor(bool? separate, DesktopCursor.Sample? sample, (int X, int Y, bool Visible) wanted)
 {
     var before = pointer.Position;
     bool changed = pointer.Update(separate, sample, 800, 600);
@@ -28,20 +28,25 @@ void ExpectCursor(bool? separate, (int X, int Y, bool Showing)? sample, (int X, 
         throw new Exception($"Cursor went from {before} to {pointer.Position}, changed={changed}, expected {wanted}");
 }
 ExpectCursor(null, null, (-1, -1, false)); // Don't seed the trackpad at the top left.
-ExpectCursor(null, (5, 6, true), (5, 6, false)); // No DXGI confirmation yet.
-ExpectCursor(true, (5, 6, true), (5, 6, true));
-ExpectCursor(null, (7, 8, true), (7, 8, true)); // Move on a frame with no DXGI mouse update.
+ExpectCursor(null, new(5, 6, true), (5, 6, true)); // DXGI says nothing until the pointer moves: a viewer that just joined still sees it.
+ExpectCursor(true, new(5, 6, true), (5, 6, true));
+ExpectCursor(null, new(7, 8, true), (7, 8, true)); // Move on a frame with no DXGI mouse update.
 ExpectCursor(null, null, (7, 8, true)); // A failed sample should not flicker.
-ExpectCursor(null, (7, 8, false), (7, 8, false));
-ExpectCursor(null, (7, 8, true), (7, 8, true));
-ExpectCursor(null, (-1, 10, true), (-1, -1, false));
-ExpectCursor(null, (800, 10, true), (-1, -1, false));
-ExpectCursor(null, (799, 599, true), (799, 599, true));
-ExpectCursor(false, null, (799, 599, false)); // Duplication reset or composited cursor.
-ExpectCursor(null, (8, 9, true), (8, 9, false));
-ExpectCursor(true, null, (8, 9, false)); // Wait for valid coordinates before showing.
-ExpectCursor(null, (8, 9, true), (8, 9, true));
+ExpectCursor(null, new(7, 8, false), (7, 8, false));
+ExpectCursor(null, new(7, 8, true), (7, 8, true));
+ExpectCursor(null, new(-1, 10, true), (-1, -1, false));
+ExpectCursor(null, new(800, 10, true), (-1, -1, false));
+ExpectCursor(null, new(799, 599, true), (799, 599, true));
+ExpectCursor(false, null, (799, 599, false)); // Drawn into the picture: not a second time.
+ExpectCursor(null, new(8, 9, true), (8, 9, false));
+ExpectCursor(true, null, (8, 9, true));
+ExpectCursor(false, new(8, 9, false, Undrawn: true), (8, 9, true)); // Windows draws none: touch was used last, or no mouse.
+ExpectCursor(null, new(900, 9, false, Undrawn: true), (-1, -1, false));
+ExpectCursor(null, new(8, 9, true), (8, 9, false));
+pointer.Reset(); // A new duplication has yet to say; the pointer comes back with the next sample.
+ExpectCursor(null, new(8, 9, true), (8, 9, true));
 Console.WriteLine("Windows cursor visibility and sampling passed");
+HeldPointerTests.Run();
 if (args.Contains("--cursor-only")) return;
 
 var queue = new InputQueue(8);

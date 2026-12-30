@@ -136,12 +136,12 @@ export class Viewport extends EventTarget {
 
   resetZoom() { this.zoom = 1; this.layout(); }
 
-  /** Viewer client coords -> normalized remote coords (0..1). */
+  /** Viewer client coords -> normalized remote coords: `nx`, `ny` on the picture (0..1); `x`, `y` past its edges too. */
   toRemote(clientX, clientY) {
     const r = this.viewer.getBoundingClientRect();
     const x = (clientX - r.left - this.ox) / (this.encW * this.scale);
     const y = (clientY - r.top - this.oy) / (this.encH * this.scale);
-    return { nx: Math.min(1, Math.max(0, x)), ny: Math.min(1, Math.max(0, y)), inside: x >= 0 && x <= 1 && y >= 0 && y <= 1 };
+    return { x, y, nx: Math.min(1, Math.max(0, x)), ny: Math.min(1, Math.max(0, y)), inside: x >= 0 && x <= 1 && y >= 0 && y <= 1 };
   }
 
   /** Normalized remote -> viewer client coords. */

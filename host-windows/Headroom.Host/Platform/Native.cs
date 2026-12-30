@@ -81,6 +81,9 @@ internal static unsafe class Native
     [DllImport("user32.dll", SetLastError = true)]
     public static extern bool SetCursorPos(int x, int y);
 
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern bool GetClipCursor(out RECT lpRect);
+
     [DllImport("user32.dll")]
     public static extern int GetSystemMetrics(int nIndex);
 
@@ -88,6 +91,7 @@ internal static unsafe class Native
     public const int SM_YVIRTUALSCREEN = 77;
     public const int SM_CXVIRTUALSCREEN = 78;
     public const int SM_CYVIRTUALSCREEN = 79;
+    public const int SM_MOUSEPRESENT = 19;
     public const int SM_SWAPBUTTON = 23;
 
     [StructLayout(LayoutKind.Sequential)]
@@ -104,6 +108,8 @@ internal static unsafe class Native
         public nint hCursor;
         public POINT ptScreenPos;
     }
+
+    public const int CURSOR_SHOWING = 1, CURSOR_SUPPRESSED = 2;
 
     [DllImport("user32.dll", SetLastError = true)]
     public static extern bool GetCursorInfo(ref CURSORINFO pci);

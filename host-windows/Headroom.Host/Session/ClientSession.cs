@@ -270,6 +270,7 @@ public sealed class ClientSession : IVideoSink
         _maxKbps = v.MaxBitrateKbps;
         _minKbps = v.MinBitrateKbps;
         _targetKbps = Math.Min(v.StartBitrateKbps, _maxKbps);
+        _input.PointerHeld = held => Enqueue(new { t = "pointer-held", held });
     }
 
     public async Task RunAsync(CancellationToken appStopping)
@@ -573,10 +574,13 @@ public sealed class ClientSession : IVideoSink
                 float nx = BinaryPrimitives.ReadSingleLittleEndian(b.AsSpan(1));
                 float ny = BinaryPrimitives.ReadSingleLittleEndian(b.AsSpan(5));
                 var mon = _pipeline?.Source?.Monitor ?? _pipeline?.Monitor;
-                if (mon == null || float.IsNaN(nx) || float.IsNaN(ny)) return;
-                int x = mon.X + Math.Clamp((int)(nx * mon.Width), 0, mon.Width - 1);
-                int y = mon.Y + Math.Clamp((int)(ny * mon.Height), 0, mon.Height - 1);
-                InputInjector.Instance.MoveTo(x, y);
+                if (mon == null || !float.IsFinite(nx) || !float.IsFinite(ny)) return;
+                int x = mon.X + Math.Clamp((int)(Math.Clamp(nx, 0, 1) * mon.Width), 0, mon.Width - 1);
+                int y = mon.Y + Math.Clamp((int)(Math.Clamp(ny, 0, 1) * mon.Height), 0, mon.Height - 1);
+                // A drag can leave the screen: there the pointer stops at the edge, but how far it went may still count
+                // (HeldPointer). Within reason: the values are the viewer's.
+                InputInjector.Instance.MoveTo(_input, x, y,
+                    (mon.X + (double)Math.Clamp(nx, -100, 100) * mon.Width, mon.Y + (double)Math.Clamp(ny, -100, 100) * mon.Height));
                 break;
             }
             case Wire.MouseRel when b.Length >= 5:

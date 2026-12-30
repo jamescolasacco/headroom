@@ -323,14 +323,22 @@ export class Session {
 
   // ------------------------------------------------------------------ connection
 
+  /** The app in front on the computer keeps the pointer in place during a drag from here, or no longer does. */
+  _pointerHeld(held) {
+    this.touch.pointerHeld(held);
+    this.cursor.setHeld(held && (this.touch.captured || this.mouse.buttons.size > 0)); // (not if that drag is over here)
+    if (this._cursorAt) this._cursorPosition(this._cursorAt);
+  }
+
   _cursorPosition(p) {
+    this._cursorAt = p;
     clearTimeout(this._lateCursorTimer);
     const cursor = this.cursor;
     const apply = () => {
       const v = this.viewport;
       // A pointer on another monitor must not become the next trackpad starting point.
       if (!p.visible && (p.x < 0 || p.y < 0 || (v.srcW && p.x >= v.srcW) || (v.srcH && p.y >= v.srcH))) {
-        cursor.setVisible(false);
+        cursor.setAway();
         return;
       }
       cursor.setPosition(p.x, p.y, p.visible);
@@ -357,6 +365,8 @@ export class Session {
     c.addEventListener('welcome', e => {
       const w = e.detail;
       this.audioMode = null; // a new session on the computer: it says again what it sends
+      if (this._welcomed) this.audio.restart?.();
+      this._cursorAt = null;
       this.joins.reset();    // and who is there
       this.monitors = w.monitors || [];
       // Back after a reconnect: what changed meanwhile (control turned off while it was away) applies as it would live.
@@ -398,6 +408,8 @@ export class Session {
       this.presenter.configure(cfg);
       if (otherDisplay) this.viewport.zoom = 1; // another display starts unzoomed, even one the same size as the last
       this.viewport.setSizes(cfg.width, cfg.height, cfg.sourceWidth, cfg.sourceHeight);
+      // The pointer's place can come first: whether that's on this display shows only now.
+      if (this._cursorAt) this._cursorPosition(this._cursorAt);
       this.monitorId = cfg.monitor;
       this._hideOverlay();
     });
@@ -416,6 +428,7 @@ export class Session {
       this._applyCursor(!this.watching);
     });
     c.addEventListener('cursor-pos', e => this._cursorPosition(e.detail));
+    c.addEventListener('pointer-held', e => this._pointerHeld(!!e.detail.held));
     c.addEventListener('audio', e => this.audio.packet(e.detail));
     c.addEventListener('audio-mode', e => this._onAudioMode(e.detail));
     c.addEventListener('clip', e => this.clipboard.onRemote(e.detail.text || ''));

@@ -120,7 +120,7 @@ export function touchFixture(t, { mode = 'trackpad', srcW = 1280, srcH = 720, sc
     srcW, srcH, encW: srcW, encH: srcH, scale, ox, oy, zoomed: false,
     toRemote(x, y) {
       const nx = (x - this.ox) / (this.encW * this.scale), ny = (y - this.oy) / (this.encH * this.scale);
-      return { nx: Math.min(1, Math.max(0, nx)), ny: Math.min(1, Math.max(0, ny)) };
+      return { x: nx, y: ny, nx: Math.min(1, Math.max(0, nx)), ny: Math.min(1, Math.max(0, ny)) };
     },
     fromRemote(nx, ny) { return { x: this.ox + nx * this.encW * this.scale, y: this.oy + ny * this.encH * this.scale }; },
     follow() { },

@@ -105,6 +105,8 @@ The host sends the cursor separately so the client can draw it locally with no l
   When `w == 0`, the client should reuse the cached shape with that `id`. The id is a content hash.
 - **`0x02` cursor position**: `[0x02][u8 flags: 1=visible][u16 rsv][i32 x][i32 y]`, in source-monitor
   pixels relative to the monitor's top-left corner.
+  A pointer that the picture already shows (Windows draws some into it), or that an app hides, isn't visible; one on
+  another monitor isn't either, with a position outside this one.
 - **`0x06` timed cursor** (the watch stream only, in place of `0x02`):
   `[0x06][u8 flags: 1=visible][u16 rsv][u32 shape id][i32 x][i32 y][i64 host µs]`, whenever the position, the
   visibility or the shape changes, and once when the watch stream starts. The time is on the same host clock as the
@@ -115,12 +117,21 @@ The host sends the cursor separately so the client can draw it locally with no l
 
 | type | layout | meaning |
 |---|---|---|
-| `0x10` | `[f32 nx][f32 ny]` | absolute pointer move, normalized 0..1 across the streamed monitor |
+| `0x10` | `[f32 nx][f32 ny]` | absolute pointer move, normalized 0..1 across the streamed monitor. During a drag it may go past the edges: the host keeps the pointer on the monitor, but see "Held pointers" |
 | `0x11` | `[i16 dx][i16 dy]` | relative move (pointer lock) |
 | `0x12` | `[u8 button][u8 down]` | buttons: 0 left, 1 middle, 2 right, 3 back, 4 forward |
 | `0x13` | `[i16 dx][i16 dy]` with optional `[u8 stepped]` | 120 units per notch. Positive dy scrolls up and positive dx scrolls right. For discrete wheels the viewer sends one notch per axis per packet and appends 1. macOS posts these as line events and otherwise posts continuous pixel events (units ÷ 1.2). Older hosts read the first five bytes. |
 | `0x14` | `[u8 flags: 1=down][u8 len][ASCII code]` | a key, as a W3C `KeyboardEvent.code` (positional; the host's layout applies). Windows maps codes to set-1 scancodes, macOS to virtual key codes (PC-only keys as Apple maps a PC keyboard: Insert → Help, PrintScreen/ScrollLock/Pause → F13/F14/F15; `MetaLeft` is ⌘) |
 | `0x16` | `[u8 phase][f32 nx][f32 ny][f32 scale]` | Windows two-contact pinch. Only send after a welcome with `touchPinch: true` and with input permission. Phases 0/1/2/3 begin, update, end and cancel. The anchor is relative to the selected display and scale is relative to the start. A host may send `{"t":"pinchUnavailable"}` to switch the viewer back to wheel zoom. |
+
+**Held pointers.** Some apps keep the pointer in place during a drag (knobs in music apps, value fields in 3D apps):
+they read how far each event moved it, then put it back. Absolute moves would count the whole way from the knob again
+each time. So while a button is held, the host compares the pointer with where its last event left it. Once something
+else has moved it, the rest of the drag is posted the way a mouse's would be: from where the pointer is, by as far as
+the viewer's position moved (in whole points or pixels, at most 125 times a second). The host tells the viewer whose
+drag it is with `{"t":"pointer-held","held":true}`, and `false` once the button is up. While it's held, a viewer that
+draws its own pointer (trackpad mode) leaves it where the host reports it, doesn't stop at the picture's edges, and
+goes on from the host's position after the drag. Older viewers ignore the message; older hosts keep every move absolute.
 
 JSON input messages:
 - `{"t":"text","s":"…"}` types text layout-independently (Unicode injection). It is used for soft

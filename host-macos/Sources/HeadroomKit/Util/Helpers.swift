@@ -10,6 +10,8 @@ public enum Clock {
         return n >= s ? Int64((n - s) / 1000) : 0
     }
     public static var nowMs: Int64 { nowUs / 1000 }
+    /// This clock at a moment given in ns of the system's uptime (mach absolute time), as captured media is stamped.
+    static func us(uptimeNs n: Int64) -> Int64 { (n - Int64(start)) / 1000 }
 }
 
 public enum Bytes {

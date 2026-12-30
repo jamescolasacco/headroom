@@ -72,6 +72,8 @@ export class TouchInput {
     this.held = null;                // a tap's press waiting for a drag: { tx, ty, timer }
     this.cursor = { nx: 0.5, ny: 0.5 };
     this.sentCursor = null;          // the pointer position the computer last got from here
+    this.captured = false;           // the app there keeps the pointer in place during this drag (pointerHeld)
+    this.reported = null;            // where the computer last said its pointer is
     this.cursorLocalAt = -Infinity;
     this.buttonDown = false;         // the left button
     this.rightDown = false;
@@ -145,7 +147,29 @@ export class TouchInput {
 
   /** Remote cursor moved by the host (e.g. an app warped it): adopt it unless we moved recently. */
   remoteCursor(nx, ny) {
-    if (!this.drivingCursor()) this.cursor = { nx, ny };
+    this.reported = { nx, ny };
+    if (!this.captured && !this.drivingCursor()) this.cursor = { nx, ny };
+  }
+
+  /**
+   * An app on the computer keeps the pointer in place while the button is down, as music apps do with a knob: only how
+   * far the finger goes counts, past the picture's edges too, and the pointer stays where the computer has it. Word of
+   * it takes a moment to get here, so it can be about a drag that's over: then the pointer is where that one left it,
+   * unless a finger has moved it since, and a drag that has begun meanwhile isn't disturbed.
+   */
+  pointerHeld(held) {
+    if (this.buttonDown || this.rightDown) this.captured = held;
+    else if (held && !this.g?.moved) this._pointerLeft();
+  }
+
+  /** The drag is over: the pointer is where the computer has it, not where the finger got to. */
+  _pointerLeft() {
+    this.captured = false;
+    this.ctx.cursor.setHeld?.(false);
+    if (!this.reported) return;
+    this.cursor = { ...this.reported };
+    this.sentCursor = null;
+    this.cursorLocalAt = -Infinity;
   }
 
   /**
@@ -153,7 +177,7 @@ export class TouchInput {
    * position arrive a round trip late, so drawing them now would pull the pointer back: it jitters.
    */
   drivingCursor() {
-    if (!this.ctx.inputAllowed()) return false;
+    if (!this.ctx.inputAllowed() || this.captured) return false;
     return this.buttonDown || this.rightDown || (this.g && this.g.kind !== 'pinch' && this.g.kind !== 'scroll' && this.g.kind !== 'pan3')
       || performance.now() - this.cursorLocalAt < 700;
   }
@@ -173,6 +197,11 @@ export class TouchInput {
 
   _moveTo(nx, ny) {
     if (!this.ctx.inputAllowed()) return;
+    if (this.captured) {
+      this.cursor = { nx, ny };
+      this._sendCursor();
+      return;
+    }
     this.cursor = { nx: Math.min(1, Math.max(0, nx)), ny: Math.min(1, Math.max(0, ny)) };
     this.cursorLocalAt = performance.now();
     this._sendCursor();
@@ -198,6 +227,7 @@ export class TouchInput {
     this._send(P.mouseButton(b, down));
     if (b === 0) this.buttonDown = down;
     if (b === 2) this.rightDown = down;
+    if (this.captured && !this.buttonDown && !this.rightDown) this._pointerLeft();
     if (!down) this.ctx.mods?.releaseAfterClick();
   }
 
@@ -401,7 +431,7 @@ export class TouchInput {
       const dx = c.x - g.cx, dy = c.y - g.cy;
       g.cx = c.x; g.cy = c.y;
       if (this.mode === 'trackpad') this._glide(g, now, dx, dy);
-      else { const r = v.toRemote(c.x, c.y); this._moveTo(r.nx, r.ny); }
+      else { const r = v.toRemote(c.x, c.y); this._moveTo(r.x, r.y); }
       g.lastMoveT = now;
       return;
     }
@@ -444,7 +474,7 @@ export class TouchInput {
       }
       if (g.kind === 'pan') { v.panBy(dx, dy); return; }
       if (this.mode === 'trackpad') this._glide(g, now, dx, dy);
-      else { const r = v.toRemote(t.x, t.y); this._moveTo(r.nx, r.ny); }
+      else { const r = v.toRemote(t.x, t.y); this._moveTo(r.x, r.y); }
       g.lastMoveT = now;
       return;
     }

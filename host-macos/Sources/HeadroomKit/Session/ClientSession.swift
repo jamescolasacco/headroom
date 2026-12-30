@@ -170,6 +170,7 @@ public final class ClientSession: WebSocketPeer, VideoSink {
         capKbps = v.maxBitrateKbps
         minKbps = v.minBitrateKbps
         targetKbps = min(v.startBitrateKbps, maxKbps)
+        input.onPointerHeld = { [weak self] held in self?.sendJson(["t": "pointer-held", "held": held]) }
     }
 
     private var queue: DispatchQueue { transport?.queue ?? .global() }
@@ -361,9 +362,11 @@ public final class ClientSession: WebSocketPeer, VideoSink {
             guard nx.isFinite, ny.isFinite else { return }
             guard let mon = pipeline?.currentSource?.monitor ?? pipeline?.monitor else { return }
             let r = mon.bounds
-            let x = r.minX + min(max(nx, 0), 0.99999) * r.width
-            let y = r.minY + min(max(ny, 0), 0.99999) * r.height
-            InputInjector.shared.moveTo(x, y)
+            let at = { (x: Double, y: Double) in CGPoint(x: r.minX + x * r.width, y: r.minY + y * r.height) }
+            // A drag can leave the screen: there the pointer stops at the edge, but how far it went may still count
+            // (HeldPointer). Within reason: the values are the viewer's.
+            InputInjector.shared.moveTo(input, at(min(max(nx, 0), 0.99999), min(max(ny, 0), 0.99999)),
+                                        beyond: at(min(max(nx, -100), 100), min(max(ny, -100), 100)))
         case Wire.mouseRel where b.count >= 5:
             InputInjector.shared.moveBy(Int(b.i16(at: 1)), Int(b.i16(at: 3)))
         case Wire.mouseButton where b.count >= 3:

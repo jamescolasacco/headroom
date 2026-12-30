@@ -570,3 +570,64 @@ test('one finger sliding past another that rests scrolls; towards or away from i
     else { assert.deepEqual(wheel, { x: 0, y: 0 }); assert.ok(f.local.pinch.length); }
   }
 });
+
+test('trackpad: a knob that holds the pointer in place turns as far as the finger goes, and the pointer stays at it', t => {
+  const f = touchFixture(t, { mode: 'trackpad', cursorAt: [0.5, 0.05] });
+  f.touch.remoteCursor(0.5, 0.05);
+  f.tap(200, 300);                          // tap, then drag: the button stays down
+  f.advance(100);
+  f.down(1, 200, 300);
+  f.advance(16); f.move(1, 200, 290);
+  f.touch.pointerHeld(true);
+  const local = [f.cursor.x, f.cursor.y];
+  const ys = () => f.sent.filter(m => m.p[0] === 'at').map(m => m.p[2]);
+  for (let i = 1; i <= 20; i++) { f.advance(16); f.move(1, 200, 290 - i * 10); f.touch.remoteCursor(0.5, 0.05); }
+  const up = ys();
+  assert.ok(up.at(-1) < -0.2, `past the top edge: ${up.at(-1)}`);
+  assert.ok(up.slice(-20).every((y, i, a) => !i || y < a[i - 1]), 'every move counts');
+  assert.deepEqual([f.cursor.x, f.cursor.y], local, 'the drawn pointer is left to the computer');
+  f.up(1);
+  assert.deepEqual(f.touch.cursor, { nx: 0.5, ny: 0.05 });
+  // The next drag starts at the knob again.
+  f.advance(200);
+  const n = f.sent.length;
+  f.slide(200, 300, 0, 40);
+  const first = f.sent.slice(n).find(m => m.p[0] === 'at').p;
+  assert.ok(first[2] > 0.05 && first[2] < 0.15, `went on from ${first[2]}`);
+});
+
+test('trackpad: word that a pointer was let go again comes late, and never pulls back a finger that has moved on', t => {
+  for (const next of ['glide', 'drag']) {
+    const f = touchFixture(t, { mode: 'trackpad' });
+    const held = [];
+    f.cursor.setHeld = on => held.push(on);
+    const drag = () => { f.tap(200, 300); f.advance(100); f.down(1, 200, 300); f.advance(16); f.move(1, 200, 290); };
+    f.touch.remoteCursor(0.3, 0.4);
+    drag();
+    f.touch.pointerHeld(true);
+    f.move(1, 200, 250);
+    f.touch.remoteCursor(0.3, 0.4);
+    f.up(1);
+    assert.deepEqual(f.touch.cursor, { nx: 0.3, ny: 0.4 });
+    assert.deepEqual(held.splice(0), [false], 'drawn here again from the lift on');
+    f.advance(30);
+    if (next === 'glide') { f.down(1, 200, 300); f.advance(16); f.move(1, 230, 300); } else drag();
+    const at = { ...f.touch.cursor };
+    assert.ok(at.nx !== 0.3 || at.ny !== 0.4);
+    f.touch.pointerHeld(false);
+    assert.deepEqual(f.touch.cursor, at, next);
+    if (next === 'glide') f.touch.pointerHeld(true); // that the drag before was held at all, later still
+    assert.deepEqual(f.touch.cursor, at, next);
+    assert.equal(f.touch.captured, false);
+    f.up(1);
+    f.touch.detach();
+  }
+});
+
+test('trackpad: word of a held pointer that comes after the button is up only says where the pointer was left', t => {
+  const f = touchFixture(t, { mode: 'trackpad' });
+  f.touch.remoteCursor(0.3, 0.4);
+  f.touch.pointerHeld(true);
+  assert.equal(f.touch.captured, false);
+  assert.deepEqual(f.touch.cursor, { nx: 0.3, ny: 0.4 });
+});

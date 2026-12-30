@@ -1,119 +1,172 @@
 import CoreGraphics
-import CoreMedia
 import CoreVideo
 import Foundation
 import ScreenCaptureKit
 
-/// ScreenCaptureKit capture of one display, straight into NV12 (BT.709, video range) IOSurfaces that the
-/// encoder takes without a CPU copy. ScreenCaptureKit only delivers a frame when the screen changed
-/// ("complete" status), which is exactly the "send only when something moved" model the pipeline wants.
-/// The cursor is left out of the video; CursorTracker sends it separately.
-final class ScreenCaptureSource: CaptureSource, SCStreamOutput, SCStreamDelegate {
+/// The capture of one display (ScreenCaptureStream), kept going: started again when it stops, when the display changes in
+/// a way it can't follow, and when it has died without saying so (CaptureWatchdog). It only delivers a frame when the
+/// screen changed, which is exactly the "send only when something moved" model the pipeline wants. The cursor is left
+/// out of the video; CursorTracker sends it separately.
+final class ScreenCaptureSource: CaptureSource {
     private let outputQueue = DispatchQueue(label: "headroom.capture", qos: .userInteractive)
-    private var stream: SCStream?
+    private let around: Surroundings
+    private let timer: DispatchSourceTimer
+
+    /// What it takes from the Mac around it (tests: a pretend one).
+    struct Surroundings {
+        var find: (String) -> MonitorInfo? = { Displays.find($0) }
+        var permitted: () -> Bool = { CGPreflightScreenCaptureAccess() }
+        /// Nothing to capture: the display sleeps, or another user's desktop is in front (fast user switching).
+        var asleep: (MonitorInfo) -> Bool = {
+            CGDisplayIsAsleep($0.displayID) != 0 || (CGSessionCopyCurrentDictionary() as? [String: Any])?["kCGSSessionOnConsoleKey"] as? Bool == false
+        }
+        var makeStream: (MonitorInfo, DispatchQueue) -> DisplayStream = { ScreenCaptureStream($0, queue: $1) }
+        var restartEngine: (String) -> Bool = { EngineRestart.request($0) }
+        var lastInputMs: () -> Int64 = { InputInjector.shared.lastInputMs.get }
+        /// How often to look whether the capture is still alive.
+        var checkMs = 500
+    }
+
+    // Under `stateLock`.
+    private let stateLock = NSLock()
+    private var stream: DisplayStream?
     private var stopped = false
     private var failures = 0
     private var restartPending = false
+    private var watchdog = CaptureWatchdog()
+    private var pictures = 0, unchanged = 0, startedMs: Int64 = 0
+
     private var reconfigToken: Int?
-    private let stateLock = NSLock()
+
+    init(monitor: MonitorInfo, around: Surroundings = Surroundings()) {
+        self.around = around
+        timer = DispatchSource.makeTimerSource(queue: DispatchQueue(label: "headroom.capture.watch", qos: .utility))
+        super.init(monitor: monitor)
+    }
 
     override func start() {
         super.start()
         reconfigToken = DisplayReconfiguration.add { [weak self] in self?.displaysChanged() }
+        timer.setEventHandler { [weak self] in self?.check() }
+        timer.schedule(deadline: .now() + .milliseconds(around.checkMs), repeating: .milliseconds(around.checkMs), leeway: .milliseconds(around.checkMs / 5))
+        timer.resume()
         Task { await self.startStream() }
     }
 
     override func stop() {
         super.stop()
         if let t = reconfigToken { DisplayReconfiguration.remove(t) }
-        stateLock.lock()
-        stopped = true
-        let s = stream
-        stream = nil
-        stateLock.unlock()
-        s?.stopCapture { _ in }
-    }
-
-    private func configuration(for m: MonitorInfo) -> SCStreamConfiguration {
-        let c = SCStreamConfiguration()
-        c.width = m.width
-        c.height = m.height
-        c.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
-        c.colorMatrix = CGDisplayStream.yCbCrMatrix_ITU_R_709_2
-        c.colorSpaceName = CGColorSpace.sRGB
-        c.showsCursor = false
-        c.scalesToFit = false
-        // Up to the display's refresh rate; each viewer's pipeline applies its own cap.
-        let fps = max(30, min(240, Int(m.refreshHz.rounded())))
-        c.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(fps))
-        c.queueDepth = 6
-        if #available(macOS 14.0, *) {
-            c.captureResolution = .best
-            c.ignoreShadowsDisplay = false
-            c.presenterOverlayPrivacyAlertSetting = .never
-        }
-        return c
+        timer.cancel()
+        stateLock.withLock { stopped = true }
+        letGo()
     }
 
     /// Returns false if the source was stopped.
     private func beginAttempt() -> Bool {
-        stateLock.lock(); defer { stateLock.unlock() }
-        if stopped { return false }
-        restartPending = false
-        return true
+        stateLock.withLock {
+            restartPending = false
+            return !stopped
+        }
     }
 
-    /// Adopts a started stream; false if the source was stopped meanwhile.
-    private func adopt(_ s: SCStream) -> Bool {
-        stateLock.lock(); defer { stateLock.unlock() }
-        if stopped { return false }
-        stream = s
-        failures = 0
-        return true
+    /// The stream being started becomes the one in use; false if the source was stopped meanwhile.
+    private func adopt(_ s: DisplayStream) -> Bool {
+        stateLock.withLock {
+            if stopped { return false }
+            stream = s
+            startedMs = Clock.nowMs
+            pictures = 0; unchanged = 0
+            return true
+        }
+    }
+
+    /// Stops the stream in use, if any, and keeps it until it has stopped.
+    private func letGo() {
+        let (s, seen): (DisplayStream?, String?) = stateLock.withLock {
+            defer { stream = nil; watchdog.ended() }
+            guard pictures + unchanged > 0 else { return (stream, nil) }
+            return (stream, "\(pictures) pictures (\(unchanged) times unchanged) in \(String(format: "%.1f", Double(Clock.nowMs - startedMs) / 1000)) s")
+        }
+        // (What it still sends is ignored: it isn't `stream` any more. Its callbacks stay set, as it may be in one of them
+        // right now.)
+        guard let s else { return }
+        // What the capture gave: a stream that froze shows here (one picture in 20 s).
+        if let seen { log(.info, "\(monitor.id): stopped after \(seen)") }
+        RetiringStreams.retire(s) { await s.stop() }
     }
 
     private func startStream() async {
         guard beginAttempt() else { return }
 
         // Re-resolve the display every time: resolution or arrangement may have changed.
-        guard let current = Displays.find(monitor.id) else {
+        guard let current = around.find(monitor.id) else {
             setStatus(.unavailable, detail: "display disconnected")
             scheduleRestart()
             return
         }
         updateMonitor(current)
-        if !CGPreflightScreenCaptureAccess() {
+        if !around.permitted() {
             setStatus(.unavailable, detail: Permissions.screenRecordingHint)
             scheduleRestart(after: 3)
             return
         }
+        await run(around.makeStream(current, outputQueue), current)
+    }
+
+    /// Starts `s` and puts it to use.
+    private func run(_ s: DisplayStream, _ current: MonitorInfo) async {
+        // In use from here on: its first picture can come before `start` has returned.
+        guard adopt(s) else { return }
+        s.onFrame = { [weak self, weak s] image, capturedUs in
+            guard let self, let s else { return }
+            let ours = self.stateLock.withLock {
+                guard self.stream === s else { return false }
+                self.watchdog.called(Clock.nowMs, picture: image != nil)
+                if image != nil { self.pictures += 1 } else { self.unchanged += 1 }
+                return true
+            }
+            if ours, let image { self.publish(image, capturedUs: capturedUs) }
+        }
+        s.onStopped = { [weak self, weak s] error in
+            guard let self, let s else { return }
+            let ns = error as NSError
+            Log.warn("capture", "\(self.monitor.id): stream stopped: \(ns.domain) \(ns.code) \(ns.localizedDescription)")
+            guard self.stateLock.withLock({ self.stream === s }) else { return }
+            self.letGo()
+            self.setStatus(.unavailable, detail: ns.code == SCStreamError.userDeclined.rawValue ? Permissions.screenRecordingHint : "capture stopped; retrying")
+            self.scheduleRestart()
+        }
         do {
-            let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-            guard let display = content.displays.first(where: { $0.displayID == current.displayID }) else {
-                setStatus(.unavailable, detail: "display not shareable")
-                scheduleRestart()
-                return
+            try await s.start()
+            let ours = stateLock.withLock {
+                guard stream === s else { return false }
+                failures = 0
+                watchdog.started(Clock.nowMs)
+                if pictures > 0 { watchdog.called(Clock.nowMs, picture: true) } // it was quicker than `start`'s answer
+                return true
             }
-            let filter = SCContentFilter(display: display, excludingWindows: [])
-            let s = SCStream(filter: filter, configuration: configuration(for: current), delegate: self)
-            try s.addStreamOutput(self, type: .screen, sampleHandlerQueue: outputQueue)
-            try await s.startCapture()
-            guard adopt(s) else {
-                try? await s.stopCapture()
-                return
-            }
-            Log.info("capture", "\(current.id) (\(current.name)) capturing \(current.width)x\(current.height) @\(Int(current.refreshHz)) Hz, scale \(current.scale)")
+            guard ours else { return } // stopped meanwhile: letGo sees to it
+            log(.info, "\(current.id) (\(current.name)) capturing \(current.width)x\(current.height) @\(Int(current.refreshHz)) Hz, scale \(current.scale)")
             setStatus(.ok)
         } catch {
+            let action: CaptureWatchdog.Action? = stateLock.withLock {
+                guard stream === s else { return nil }
+                return error is TimeLimitExceeded ? watchdog.startTimedOut() : CaptureWatchdog.Action.none
+            }
+            guard let action else { return }
+            letGo()
             let ns = error as NSError
             let detail: String
-            if ns.domain == SCStreamErrorDomain, ns.code == SCStreamError.userDeclined.rawValue {
+            if case ScreenCaptureStream.StartError.notShareable = error {
+                detail = "display not shareable"
+            } else if ns.domain == SCStreamErrorDomain, ns.code == SCStreamError.userDeclined.rawValue {
                 detail = Permissions.screenRecordingHint
             } else {
-                detail = ns.localizedDescription
+                detail = error is TimeLimitExceeded ? "the capture didn't start; retrying" : ns.localizedDescription
             }
-            Log.warn("capture", "\(current.id): could not start capture: \(ns.domain) \(ns.code) \(ns.localizedDescription)")
+            Log.warn("capture", "\(current.id): could not start capture: \(error is TimeLimitExceeded ? "\(error)" : "\(ns.domain) \(ns.code) \(ns.localizedDescription)")")
             setStatus(.unavailable, detail: detail)
+            if case .restartEngine(let why) = action, around.restartEngine(why) { return }
             scheduleRestart()
         }
     }
@@ -131,7 +184,7 @@ final class ScreenCaptureSource: CaptureSource, SCStreamOutput, SCStreamDelegate
     }
 
     private func displaysChanged() {
-        guard let m = Displays.find(monitor.id) else { return }
+        guard let m = around.find(monitor.id) else { return }
         guard m.width != monitor.width || m.height != monitor.height || m.refreshHz != monitor.refreshHz else {
             updateMonitor(m) // position/arrangement only: cursor mapping follows, the stream doesn't change
             return
@@ -139,55 +192,54 @@ final class ScreenCaptureSource: CaptureSource, SCStreamOutput, SCStreamDelegate
         Log.info("capture", "\(m.id): display mode changed to \(m.width)x\(m.height)")
         updateMonitor(m)
         bumpGeneration()
-        stateLock.lock()
-        let s = stream
-        stateLock.unlock()
-        s?.updateConfiguration(configuration(for: m)) { [weak self] err in
-            if let err {
-                Log.warn("capture", "reconfigure failed (\(err.localizedDescription)); restarting stream")
+        guard let s = stateLock.withLock({ stream }) else { return }
+        Task { [weak self] in
+            do { try await s.update(m) } catch {
+                Log.warn("capture", "reconfigure failed (\(error)); restarting stream")
                 self?.restartStream()
             }
         }
     }
 
+    /// The picture on the viewers' screens stays until the new stream brings its first.
     private func restartStream() {
-        stateLock.lock()
-        let s = stream
-        stream = nil
-        stateLock.unlock()
-        s?.stopCapture { _ in }
-        scheduleRestart(after: 0.2)
+        letGo()
+        scheduleRestart(after: 0)
     }
 
-    // ------------------------------------------------------------------ SCStreamOutput / delegate
+    // ------------------------------------------------------------------ is it still alive?
 
-    func stream(_ stream: SCStream, didOutputSampleBuffer sb: CMSampleBuffer, of type: SCStreamOutputType) {
-        guard type == .screen, sb.isValid,
-              let atts = CMSampleBufferGetSampleAttachmentsArray(sb, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
-              let raw = atts.first?[.status] as? Int, let st = SCFrameStatus(rawValue: raw) else { return }
-        // .idle = nothing changed (no image); .blank/.suspended = display asleep or capture paused.
-        guard st == .complete, let pb = CMSampleBufferGetImageBuffer(sb) else { return }
-        publish(pb, capturedUs: Self.capturedUs(sb))
+    /// When captures keep dying and the engine can't be started again, each still brings one picture: the same few lines
+    /// every two seconds, so only for the first ones.
+    private func log(_ level: Log.Level, _ what: String) {
+        let again = stateLock.withLock { watchdog.dead > CaptureWatchdog.deadInARow }
+        if again { Log.debug("capture", what) } else if level == .warn { Log.warn("capture", what) } else { Log.info("capture", what) }
     }
 
-    /// When the screen looked like this frame, on Clock's µs: its presentation time is on the host clock, as the sound's
-    /// is (AudioService), so picture and sound captured together carry the same time. Nil if it makes no sense.
-    static func capturedUs(_ sb: CMSampleBuffer) -> Int64? {
-        let pts = CMSampleBufferGetPresentationTimeStamp(sb)
-        guard pts.isNumeric else { return nil }
-        let age = CMTimeConvertScale(CMTimeSubtract(CMClockGetTime(CMClockGetHostTimeClock()), pts), timescale: 1_000_000, method: .roundHalfAwayFromZero)
-        guard age.isNumeric, age.value > -50_000, age.value < 1_000_000 else { return nil }
-        return Clock.nowUs - max(0, age.value)
-    }
-
-    func stream(_ stream: SCStream, didStopWithError error: Error) {
-        let ns = error as NSError
-        Log.warn("capture", "\(monitor.id): stream stopped: \(ns.domain) \(ns.code) \(ns.localizedDescription)")
-        stateLock.lock()
-        if self.stream === stream { self.stream = nil }
-        stateLock.unlock()
-        setStatus(.unavailable, detail: ns.code == SCStreamError.userDeclined.rawValue ? Permissions.screenRecordingHint : "capture stopped; retrying")
-        scheduleRestart()
+    private func check() {
+        let asleep = around.asleep(monitor)
+        let input = around.lastInputMs()
+        guard let (s, action) = stateLock.withLock({
+            stream.map { ($0, watchdog.tick(Clock.nowMs, asleep: asleep, canProbe: $0.canSnapshot, inputMs: input)) }
+        }) else { return }
+        switch action {
+        case .none: break
+        case .probe:
+            let asked = Clock.nowMs
+            Task(priority: .utility) { [weak self] in
+                let image = await s.snapshot()
+                guard let self else { return }
+                self.stateLock.withLock {
+                    if self.stream === s { self.watchdog.probed(Clock.nowMs, askedMs: asked, image) }
+                }
+            }
+        case .restart(let why):
+            log(.warn, "\(monitor.id): the capture went quiet (\(why)); starting it again")
+            restartStream()
+        case .restartEngine(let why):
+            log(.warn, "\(monitor.id): the capture keeps going quiet (\(why))")
+            if !around.restartEngine(why) { restartStream() }
+        }
     }
 }
 
